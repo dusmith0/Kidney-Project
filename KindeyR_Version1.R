@@ -36,9 +36,13 @@ kidney <- read.csv("ckd-dataset-v2.csv")[-c(1,2),]
 unique(kidney['grf'])
   # I have no idea what 'p' could stand for...
 kidney <- kidney[which(kidney['grf'] != ' p '),]
-str(kidney)
-head(kidney)
-
+## str(kidney)
+## head(kidney)
+sum((kidney$stage == "s1")) 
+sum((kidney$stage == "s2"))
+sum((kidney$stage == "s3"))
+sum((kidney$stage == "s4"))
+sum((kidney$stage == "s5"))
 
 
 ## Helper loop to allow for quicker ordinal values
@@ -47,7 +51,7 @@ ranking <- function(col){
   unique_values <- unique(col)
   ## subtracting a value for the strictly "<" is needed to keep the smallest value different from the bin above it
   numbers <- parse_number(unique_values) - ifelse(grepl("<", unique_values), 10, 0)
-  orders <- unique_values[order(numbers)]
+  orders <- unique_values[order(numbers, na.last = TRUE)]
   
   # setting levels
   as.integer(factor(col, levels = orders)) - 1
@@ -63,7 +67,7 @@ ordinal <- kidney %>%
   mutate(across(where(is.character) & !any_of(c("class","stage")), as.numeric)) %>%
   select(-c(affected))
 
-
+sum(is.na(ordinal))
 
 ##### EDA --------------------------------------------------------  #####
 
@@ -124,25 +128,27 @@ ordinal_corr <- ordinal %>%
 heat_map <- pheatmap(cor(ordinal_corr), display_numbers = TRUE)
 ggsave("Heatmap.png", heat_map, width = 16, height = 15, dpi = 300)
 
-## Running VIF calculation  -- R usually needs a mock model to run VIF
-## the "performance" package maybe able to handle it without the model.
-vif_check <- ordinal %>%
+## Running VIF calculation
+# Convert stage to numeric values (1 through 5)
+stage_num <- parse_number(as.character(ordinal$stage))
+
+vif_before_data <- ordinal %>%
+  select(-c(stage, class)) %>% 
   select(where(is.numeric))
 
-# This seems to work, and can recreate the vif, unfortunately it will remove the 
-# random variable chosen as the dependent variable. Switching will create the same VIF
-# values, and will return the missing one. A loop spit out all, but that seem uncessisary. 
-fit <- lm(vif_check[[1]] ~ ., data = vif_check[-1])
-vif(fit)
+# Fit the full linear model
+fit_before <- lm(stage_num ~ ., data = vif_before_data)
 
+# Extract baseline VIF values
+sort(car::vif(fit_before), decreasing = TRUE)
 
-
+# VIF for after removing values
 vif_check_new <- ordinal %>%
   select(-c(stage, grf, bp.limit, hemo, class))%>%
   select(where(is.numeric))
 
-fit <- lm(vif_check_new[[2]] ~ ., data = vif_check_new[-2])
-vif(fit)
+fit_new <- lm(stage_num ~ ., data = vif_check_new)
+sort(car::vif(fit_new), decreasing = TRUE)
 
 
 ##### Modeling ----------------------------------------------------  #####
@@ -152,33 +158,6 @@ ordinal_red <- kidney %>%
   mutate(across(all_of(to_ordinal), ranking)) %>%
   mutate(across(where(is.character) & !any_of(c("class","stage")), as.numeric)) %>%
   select(-c(affected, grf, bp.limit, hemo, class))
-
-
-## Running regression with Kidney Disease as target
-ckd <- ordinal %>%
-      select(-c(stage)) %>%
-      select(-c(bp.limit, pcv, rbcc, sc, su)) %>% 
-       ## dropping values Ali dropped due to collinearity
-      mutate(class = ifelse(class == "ckd", 1, 0)) %>%
-      mutate(across(where(is.character), as.factor))
-
-fit <- glm(class ~ ., 
-           family = binomial(link = "logit"),
-           data = ckd)
-
-summary(fit)
-vif(fit)
-## This fails to converge
-
-## Trying this with GLMnet's regurlaization
-target <- ckd$class
-X <- ckd %>% select(-class)
-X <- as.matrix(X)
-
-cv <- cv.glmnet(X, target, family = "binomial", 
-              alpha = 1)
-
-coef(cv)
 
 
 ### Ordinal Regression
@@ -215,6 +194,9 @@ fit_horseshoe <- brm(
 # Model Summary and Visualization
 summary(fit_horseshoe)
 plot(fit_horseshoe)
+
+
+
 
 unique(ordinal_red$sod)
 ### Running Cumulative Ordinal Models
