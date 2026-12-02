@@ -1,6 +1,6 @@
 # Ordinal Modeling of Chronic Kidney Disease (CKD) Stage
 
-A Bayesian ordinal logistic regression analysis predicting Chronic Kidney Disease (CKD) stages (Stages 1–5) using clinical and laboratory biomarkers from a patient cohort in Bangladesh. Developed for **STAT 638**.
+A Bayesian ordinal logistic regression analysis predicting Chronic Kidney Disease (CKD) stages (Stages 1–5) using clinical and laboratory biomarkers from a patient cohort in Bangladesh. 
 
 ---
 
@@ -8,12 +8,12 @@ A Bayesian ordinal logistic regression analysis predicting Chronic Kidney Diseas
 
 Chronic Kidney Disease (CKD) is an irreversible condition that progresses across five distinct clinical stages based on estimated Glomerular Filtration Rate (eGFR). Treating CKD staging as a binary outcome loses valuable clinical granularity, whereas modeling the ordered progression provides clearer insight into risk factors driving disease severity.
 
-This repository implements a **Bayesian Proportional-Odds Cumulative Logit Model** using `brms` (Stan) and `NIMBLE` in R to:
+This repository implements a **Bayesian Proportional-Odds Cumulative Logit Model** using `brms` (Stan) in R to:
 1. Screen 21 candidate clinical and laboratory predictors using **Regularized Horseshoe Priors**.
-2. Compare reduced candidate models via **Leave-One-Out Cross-Validation (LOO-CV)** and **WAIC**.
+2. Compare reduced candidate models via **Leave-One-Out Cross-Validation (LOO-CV)**.
 3. Incorporate **literature-informed Gaussian priors** alongside uninformative and heavy-tailed sensitivity checks.
 4. Benchmark Bayesian parameter estimates against a classical frequentist `MASS::polr` proportional-odds model.
-5. Extend the baseline model with a **Hierarchical Prior structure** in `NIMBLE` to pool information across discrete serum sodium (`sod`) clinical tiers.
+5. Extend the baseline model with a **Hierarchical Prior structure**  to pool information across discrete serum sodium (`sod`) clinical tiers.
 
 ---
 
@@ -53,6 +53,15 @@ This repository implements a **Bayesian Proportional-Odds Cumulative Logit Model
    * Modeled serum sodium tier effects (`sod1`, `sod2`, `sod3`) using a shared hierarchical variance component ($\sigma_{\text{sod}} \sim \text{Half-Normal}(0, 0.5)$) to stabilize estimates in sparse severe hyponatremia categories.
 
 ---
+## Visuals
+
+![Correlation Matrix Heatmap](images/Heatmap.png)
+![Ordinal Covariate Distributions](images/Hist.png)
+![Discrete Covariate Boxplots](images/Descrete_boxplot.png)
+![Effect of PCV](images/pcv.png)
+![Effect of Age](images/age.png)
+![Model D Predictions](images/Predict.png)
+
 
 ## 🛠️ Tech Stack & Dependencies
 
