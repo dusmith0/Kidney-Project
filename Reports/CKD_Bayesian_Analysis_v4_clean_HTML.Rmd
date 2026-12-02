@@ -1,0 +1,2182 @@
+---
+title: "STAT 638 Project: Ordinal Modeling of CKD Stage"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    code_download: true
+    df_print: paged
+---
+
+
+## 0. Setup
+All imports for the notebook: data handling, plotting, VIF, PyMC/ArviZ for the Bayesian models, and `OrderedModel` for the frequentist comparison.
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 7,
+                      results = "hide")
+```
+
+```{r libraries}
+library("tibble")      ## handling tibble data frames
+library("posterior")   ## Baysian Modeling
+library("dplyr")       ## Data Hanlding
+library("readr")       ## reading in excel files
+library("ggplot2")     ## Graphics
+library("patchwork")   ## Graphics control
+library("rlang")       ## Macro type of package
+library("car")         ## General Statistical Package
+library("glmnet")      ## Regularized GLM package
+library("regclass")    ## VIF on a Dataframe without specified target
+library("ordinal")     ## to run frequentest ordinal regression
+library("brms")        ## Baysian Modeling
+library("fastDummies") ## Setting dummy variables
+library("tidybayes")
+library("purrr")
+library("loo")
+library("bayesplot")
+library("bayestestR")
+library("MASS")
+library("tidyr")
+
+```
+
+## Stan backend
+
+rstan compiles models through a `sink()` that breaks inside knitr on Windows ("invalid connection"). CmdStan compiles in a separate process and avoids this, so brms is pointed at it whenever CmdStan is installed. If it is not, the document falls back to rstan, which may hit the same error when knitting.
+
+```{r stan-backend}
+has_cmdstan <- requireNamespace("cmdstanr", quietly = TRUE) &&
+  !is.null(cmdstanr::cmdstan_version(error_on_NA = FALSE))
+options(brms.backend = if (has_cmdstan) "cmdstanr" else "rstan")
+cat("brms backend:", getOption("brms.backend"), "\n")
+```
+
+## MCMC diagnostics helper
+
+One function checks every fit, so all text diagnostics have the same format and are collected in `diag_log` (printed in the last section). Targets: R-hat < 1.01, bulk and tail ESS > 400, no divergences, no max-treedepth hits, BFMI > 0.3. Plots are drawn for model D only (section 4).
+
+```{r mcmc-helper}
+diag_log <- list()
+
+mcmc_check <- function(fit, name, variable = c("^b_", "^hs_global$"), max_treedepth = 10) {
+  s <- summarise_draws(
+    subset_draws(as_draws_df(fit), variable = variable, regex = TRUE),
+    "rhat", "ess_bulk", "ess_tail"
+  )
+  np <- nuts_params(fit)
+  np <- np[order(np$Chain, np$Iteration), ]
+  divergences    <- sum(np$Value[np$Parameter == "divergent__"])
+  treedepth_hits <- sum(np$Value[np$Parameter == "treedepth__"] >= max_treedepth)
+  energy <- np[np$Parameter == "energy__", ]
+  bfmi <- min(tapply(energy$Value, energy$Chain,
+                     function(e) sum(diff(e)^2) / sum((e - mean(e))^2)))
+
+  out <- tibble(
+    model          = name,
+    max_rhat       = max(s$rhat, na.rm = TRUE),
+    min_ess_bulk   = min(s$ess_bulk, na.rm = TRUE),
+    min_ess_tail   = min(s$ess_tail, na.rm = TRUE),
+    divergences    = as.integer(divergences),
+    treedepth_hits = as.integer(treedepth_hits),
+    min_bfmi       = bfmi
+  ) %>%
+    mutate(status = if_else(
+      max_rhat < 1.01 & min_ess_bulk > 400 & min_ess_tail > 400 &
+        divergences == 0 & treedepth_hits == 0 & min_bfmi > 0.3,
+      "OK", "CHECK"))
+
+  cat(sprintf("%-34s | r_hat %.4f | ess_bulk %6.0f | ess_tail %6.0f | div %d | treedepth %d | BFMI %.2f | %s\n",
+              name, out$max_rhat, out$min_ess_bulk, out$min_ess_tail,
+              out$divergences, out$treedepth_hits, out$min_bfmi, out$status))
+  diag_log[[name]] <<- out
+  invisible(out)
+}
+```
+
+# 1. Data Loading and Cleaning
+_____________________________________________________________
+
+## Read and clean
+
+```{r read-data}
+data <- read.csv("C:/Users/Ali/OneDrive/Desktop/ckd-dataset-v2.csv",
+                 stringsAsFactors = FALSE,
+                 check.names = FALSE)
+data <- data[-c(1, 2), , drop = FALSE]
+
+# Rows where `grf` is the placeholder `" p "` are removed.
+data <- data[which(data['grf'] != ' p '),]
+```
+
+
+## Map categories to integers
+
+Sodium is mapped to four clinical tiers rather than the original nine bins:
+1 = < 133, 2 = 133–138, 3 = 138–143, 4 = ≥ 143.
+
+```{r mappings}
+bgr_mapping <- c("< 112"=0, 
+                 "112 - 154"=1, 
+                 "154 - 196"=2,
+                 "196 - 238"=3,
+                 "238 - 280"=4,
+                 "280 - 322"=5,
+                 "322 - 364"=6,
+                 "364 - 406"=7,
+                 "406 - 448"=8,
+                 "≥ 448"=9)
+
+bu_mapping <- c("< 48.1"=0,
+                "48.1 - 86.2"=1,
+                "86.2 - 124.3"=2,
+                "124.3 - 162.4"=3,
+                "162.4 - 200.5"=4,
+                "200.5 - 238.6"=5,
+                "238.6 - 276.7"=6,
+                "≥ 352.9"=7)
+
+sod_mapping <- c("< 118"=0,
+                 "118 - 123"=1,
+                 "123 - 128"=2,
+                 "128 - 133"=3,
+                 "133 - 138"=4,
+                 "138 - 143"=5,
+                 "143 - 148"=6,
+                 "148 - 153"=7,
+                 "≥ 158"=8)
+
+# Mapping the 9 original codes into the 4 clinical tiers
+four_level_mapping <- c(
+    '< 118'= 1,      # tier 1: lowest sodium
+    '118 - 123'= 1,  # tier 1: lowest sodium
+    '123 - 128'= 1,  # tier 1: lowest sodium
+    '128 - 133'= 1,  # tier 1: lowest sodium
+    '133 - 138'= 2,  # tier 2: reference group
+    '138 - 143'= 3,  # tier 3: high-normal
+    '143 - 148'= 4,  # tier 4: hypernatremia
+    '148 - 153'= 4,  # tier 4: hypernatremia
+    '≥ 158'= 4       # tier 4: hypernatremia
+)
+
+sc_mapping <- c("< 3.65"=0,
+                "3.65 - 6.8"=1,
+                "6.8 - 9.95"=2,
+                "9.95 - 13.1"=3,
+                "13.1 - 16.25"=4,
+                "16.25 - 19.4"=5,
+                "≥ 28.85"=6)
+
+pot_mapping <- c("< 7.31"=0, 
+                 "7.31 - 11.72"=1, 
+                 "38.18 - 42.59"=2,
+                 "≥ 42.59"=3)
+
+hemo_mapping <- c("< 6.1"=0,
+                  "6.1 - 7.4"=1,
+                  "7.4 - 8.7"=2,
+                  "8.7 - 10"=3,
+                  "10 - 11.3"=4,
+                  "11.3 - 12.6"=5,
+                  "12.6 - 13.9"=6,
+                  "13.9 - 15.2"=7,
+                  "15.2 - 16.5"=8,
+                  "≥ 16.5"=9)
+
+pcv_mapping <- c("< 17.9"=0,
+                 "17.9 - 21.8"=1,
+                 "21.8 - 25.7"=2,
+                 "25.7 - 29.6"=3,
+                 "29.6 - 33.5"=4,
+                 "33.5 - 37.4"=5,
+                 "37.4 - 41.3"=6,
+                 "41.3 - 45.2"=7,
+                 "45.2 - 49.1"=8,
+                 "≥ 49.1"=9)
+
+rbcc_mapping <- c("< 2.69"=0,
+                  "2.69 - 3.28"=1,
+                  "3.28 - 3.87"=2,
+                  "3.87 - 4.46"=3,
+                  "4.46 - 5.05"=4,
+                  "5.05 - 5.64"=5,
+                  "5.64 - 6.23"=6,
+                  "6.23 - 6.82"=7,
+                  "≥ 7.41"=8)
+
+wbcc_mapping <- c("< 4980"=0,
+                  "4980 - 7360"=1,
+                  "7360 - 9740"=2,
+                  "9740 - 12120"=3,
+                  "12120 - 14500"=4,
+                  "14500 - 16880"=5,
+                  "16880 - 19260"=6,
+                  "19260 - 21640"=7,
+                  "≥ 24020"=8)
+
+age_mapping <- c("< 12"=0, 
+                 "12 - 20"=1,
+                 "20 - 27"=2,
+                 "27 - 35"=3,
+                 "35 - 43"=4,
+                 "43 - 51"=5,
+                 "51 - 59"=6, 
+                 "59 - 66"=7,
+                 "66 - 74"=8, 
+                 "≥ 74"=9)
+
+sg_mapping <- c("< 1.007"=0,
+                "1.009 - 1.011"=1,
+                "1.015 - 1.017"=2,
+                "1.019 - 1.021"=3,
+                "≥ 1.023"=4)
+
+al_mapping <- c("< 0"=0,
+                "1 - 1"=1,
+                "2 - 2"=2,
+                "3 - 3"=3,
+                "≥ 4"=4)
+
+su_mapping <- c("< 0"=0,
+                "1 - 2"=1,
+                "2 - 2"=2,
+                "3 - 4"=3,
+                "4 - 4"=4,
+                "≥ 4"=5)
+
+grf_mapping <- c("< 26.6175"=0,
+                 "26.6175 - 51.7832"=1,
+                 "51.7832 - 76.949"=2,
+                 "76.949 - 102.115"=3,
+                 "102.115 - 127.281"=4,
+                 "127.281 - 152.446"=5,
+                 "152.446 - 177.612"=6,
+                 "177.612 - 202.778"=7,
+                 "202.778 - 227.944"=8,
+                 "≥ 227.944"=9)
+
+stage_mapping <- c("s1"=0,
+                   "s2"=1,
+                   "s3"=2,
+                   "s4"=3,
+                   "s5"=4)
+
+class_mapping <- c("notckd"=0,
+                   "ckd"=1)
+```
+
+```{r apply-mappings}
+map_values <- function(x, mapping) unname(as.numeric(mapping[as.character(x)]))
+for (nm in c("bgr", "bu", "sod", "sc", "pot", 
+             "hemo", "pcv", "rbcc", "wbcc", 
+             "age", "sg", "al", "su", "grf", 
+             "stage", "class")) {
+  mapping <- if (nm == "sod") four_level_mapping else get(paste0(nm, "_mapping"))
+  data[[nm]] <- map_values(data[[nm]], mapping)
+}
+
+integer_cols <- c("bp (Diastolic)", "bp limit", "rbc", "pc",
+                  "pcc", "ba","htn", "dm", "cad", "appet",
+                  "pe", "ane", "affected")
+for (nm in integer_cols) {
+  data[[nm]] <- as.integer(as.character(data[[nm]]))
+}
+
+colnames(data)[colnames(data) == "bp (Diastolic)"] <- "bp_Diastolic"
+colnames(data)[colnames(data) == "bp limit"] <- "bp_limit"
+               
+str(data)
+```
+
+## Duplicate columns
+
+```{r duplicates}
+duplicate_pairs <- list()
+for (i in seq_along(data)) {
+  if (i > 1) for (j in seq_len(i - 1)) {
+    if (identical(data[[i]], data[[j]])) {
+      duplicate_pairs[[length(duplicate_pairs) + 1L]] <- c(names(data)[i], names(data)[j])
+    }
+  }
+}
+print(duplicate_pairs)
+```
+
+`affected` duplicates `class`, so it is dropped.
+
+```{r drop-affected}
+df <- data[, names(data) != "affected", drop = FALSE]
+```
+
+
+# 2. Exploratory analysis
+_____________________________________________________________
+
+## Histograms per predictor
+
+```{r historgrams}
+## Creating Histograms for each predictor value
+dist_check <- function(df){
+  ## Removed Binary Predictors
+  med_term <- names(df)[sapply(df, function(col) length(unique(col)) > 2)]
+
+  plots <- lapply(med_term, function(col) { 
+    ggplot(data = df, aes(x = !!sym(col))) + 
+      geom_bar(fill = "blue") +
+      labs(y = "frequency") + 
+      theme_minimal() 
+  })
+  
+  grid <- wrap_plots(plots) + 
+    plot_annotation(
+      title = "Histograms for distribution checking",
+    )
+  return(grid)
+}
+
+dist_check(df)
+
+```
+
+## Multi-Box plot by stage and predictor
+
+```{r Box-Plot}
+## Creating Multi box plot By stage and predictor
+## As R does not handle binary the same as Python, I removed the binary predictors. 
+box_plot <- function(df, target = "stage") {
+  med_term <- setdiff(names(df)[sapply(df, function(col) length(unique(col)) > 2)],
+                      target)
+  
+  plots <- lapply(med_term, function(col) {
+    ggplot(data = df, aes(x = factor(!!sym(target)), y = !!sym(col))) + 
+      geom_boxplot(fill = "blue", alpha = .90, outlier.size = 0.8) + 
+      theme_minimal(base_size = 9) + 
+      labs(y = col, x = NULL) + 
+      theme(
+        axis.title.y = element_text(size = 14)
+      )
+  })
+  
+  grid <- wrap_plots(plots, ncol = 4) + 
+    plot_annotation(
+      title = "Box-Plot of Predictor by Stage",
+      theme = theme(plot.title = element_text(size = 20, face = "bold"))
+      )
+  return(grid)
+}  
+
+grid_plot <- box_plot(df)
+print(grid_plot)
+```
+## Correlation matrix
+
+```{r corr-plot}
+numeric_df <- df[, vapply(df, is.numeric, logical(1)), drop = FALSE]
+corr_matrix <- cor(numeric_df, use = "everything")
+
+plot_corr <- function(mat, title = NULL) {
+  long <- as.data.frame(as.table(mat))
+  names(long) <- c("x", "y", "correlation")
+  ggplot(long, aes(x, y, fill = correlation)) +
+    geom_tile(color = "white", linewidth = 0.5) +
+    geom_text(aes(label = ifelse(is.na(correlation), "NA", sprintf("%.1f", correlation))), size = 2.5) +
+    scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0,
+                         limits = c(-1, 1), na.value = "grey85") +
+    coord_fixed() + labs(title = title, x = NULL, y = NULL, fill = "r") +
+    theme_minimal() + theme(axis.text.x = element_text(angle = 90, hjust = 1))
+}
+plot_corr(corr_matrix)
+```
+
+## Correlation with CKD stage
+
+```{r stage-corr}
+stage_corr <- corr_matrix[, "stage"]
+stage_corr <- stage_corr[names(stage_corr) != "stage"]
+stage_corr <- stage_corr[order(abs(stage_corr), decreasing = TRUE)]
+print(stage_corr)
+```
+
+## Multicollinearity (VIF)
+
+VIF on numeric predictors, excluding `stage` and `grf` (`grf` defines stage, so it is leakage).
+
+```{r vif-function}
+# Auxiliary-regression VIF; includes intercept in regressions, not in output.
+compute_vif <- function(dat) {
+  features <- setdiff(names(dat), "const")
+  vals <- vapply(features, function(nm) {
+    other <- setdiff(features, nm)
+    if (!length(other)) return(1)
+    yy <- dat[[nm]]
+    xx <- cbind(1, as.matrix(dat[, other, drop = FALSE]))
+    fit <- lm.fit(xx, yy)
+    residual <- fit$residuals
+    sst <- sum((yy - mean(yy))^2)
+    if (sst == 0) return(NaN)
+    r2 <- 1 - sum(residual^2)/sst
+    if (r2 >= 1) Inf else 1/(1-r2)
+  }, numeric(1))
+  out <- data.frame(feature = names(vals), VIF = unname(vals))
+  out[order(out$VIF, decreasing = TRUE), , drop = FALSE]
+}
+```
+
+```{r vif-initial}
+X_check <- df[, setdiff(names(df), c("stage", "grf")), drop = FALSE]
+X_check <- X_check[, vapply(X_check, is.numeric, logical(1)), drop = FALSE]
+X_check <- cbind(const = 1, X_check)
+vif_data <- compute_vif(X_check)
+print(vif_data)
+```
+
+```{r corr-predictors}
+corr_x <- cor(X_check[, names(X_check) != "const", drop = FALSE])
+plot_corr(corr_x)
+```
+
+## Final predictor set
+
+Removed variables:
+
+- `bp limit`, `hemo`, `class`: high VIF.
+- `sc` (serum creatinine): used to compute eGFR, which defines stage. Otherwise leads to numerical instability.
+- `pot`: only 3 non-zero patients, all in stage 5. Can also lead to numerical instability.
+
+```{r vif-final}
+X_check2 <- df[, setdiff(names(df), c("stage", "grf", "bp_limit", "hemo", "class", "sc", "pot")), drop = FALSE]
+X_check2 <- X_check2[, vapply(X_check2, is.numeric, logical(1)), drop = FALSE]
+X_check2 <- cbind(const = 1, X_check2)
+vif_data2 <- compute_vif(X_check2)
+print(vif_data2)
+```
+
+
+
+# 2b. Baseline frequentest comparison
+_____________________________________________________________
+
+Fit the frequentist ordinal logit on the same four variables, compare estimates and interval widths with model D, and compare leave-one-out log predictive scores.
+
+## Frequentest model: proportional-odds ordinal logistic regression
+
+```{r clm-fit}
+y <- df[["stage"]]
+X <- X_check2[, names(X_check2) != "const", drop = FALSE]
+model_df <- X
+model_df$stage <- ordered(y, levels = 0:4)
+model_formula <- reformulate(sprintf("`%s`", gsub("`", "", names(X), fixed = TRUE)),
+                             response = "stage")
+model <- ordinal::clm(
+  model_formula,
+  data = model_df,
+  link = "logit",
+  control = ordinal::clm.control(method = "Newton", maxIter = 5000, gradTol = 1e-5)
+)
+summary(model)
+```
+
+Fit check: a condition number of the Hessian well below 1e5 indicates a stable fit.
+
+```{r clm-check}
+model$cond.H
+```
+
+## Significant predictors (p < 0.05)
+
+```{r clm-significant, results="asis"}
+coef_tab <- coef(summary(model))
+results_df <- data.frame(
+  parameter = rownames(coef_tab),
+  coef      = coef_tab[, "Estimate"],
+  std_err   = coef_tab[, "Std. Error"],
+  p_value   = coef_tab[, "Pr(>|z|)"],
+  row.names = NULL
+)
+results_df <- results_df[!grepl("\\|", results_df$parameter), ]   # drop thresholds
+significant <- results_df[!is.na(results_df$p_value) & results_df$p_value < 0.05, ]
+significant$odds_ratio <- exp(significant$coef)
+knitr::kable(significant, digits = 3, caption = "Frequentist significant predictors")
+```
+
+## Age and stage
+
+```{r age-crosstab}
+plot_df <- data.frame(age = X[["age"]], stage = y)
+counts <- table(factor(plot_df$age, levels = 0:9), factor(plot_df$stage, levels = 0:4))
+dimnames(counts) <- list(names(age_mapping), paste("Stage", 1:5))
+cat("Patient counts:\n")
+print(counts)
+cat("\nPatients per age group:\n")
+print(rowSums(counts))
+```
+
+```{r age-plot, fig.height=5}
+proportions <- sweep(counts, 1, rowSums(counts), "/")
+plot_prop <- as.data.frame(as.table(proportions))
+names(plot_prop) <- c("age", "stage", "proportion")
+ggplot(plot_prop, aes(x = age, y = proportion, fill = stage)) +
+  geom_col() +
+  scale_fill_viridis_d(name = "CKD stage") +
+  labs(x = "Age group", y = "Proportion of patients",
+       title = "CKD Stage Distribution by Age Group") +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+
+# 3. Screening Model: Ordinal Logit with a regularized horseshoe prior
+_____________________________________________________________
+
+Make sodium a three-level factor (reference tier 2), standardize all predictors, and set the horseshoe hyperparameters (p0 = 5, slab scale 2). Fit the cumulative-logit model with NUTS (4 chains) and print the coefficient summary.
+
+```{r, include = TRUE}
+features_to_screen <- setdiff(names(df), c("stage", "grf", "bp_limit", "hemo", "class", "sc", "pot"))
+X_raw <- df[, features_to_screen, drop = FALSE]
+
+# Create dummy columns for 'sod' and remove reference tier ('sod_2')
+X_dummy <- fastDummies::dummy_cols(X_raw, select_columns = "sod", remove_selected_columns = TRUE)
+if ("sod_2" %in% names(X_dummy)) X_dummy$sod_2 <- NULL
+
+# Standardize predictor columns (mean = 0, sd = 1)
+Xs <- as.data.frame(scale(X_dummy))
+
+# Setting the data and pullling initial values
+data_df <- cbind(stage = factor(df$stage, ordered = TRUE), Xs)
+n <- nrow(Xs)
+D <- ncol(Xs)
+
+# Setting Prior Hyperparameters
+p0 <- 5               # Prior guesss for number of relevant predictors
+sigma_pseudo <- 2.0   # Logistic approximation
+tau0 <- (p0 / (D - p0)) * (sigma_pseudo / sqrt(n))
+slab_scale <- 2.0
+
+# Defining the prior
+hs_prior <- set_prior(
+  horseshoe(
+    scale_global = tau0, 
+    scale_slab   = slab_scale,
+    df           = 1,
+    df_global    = 1,
+    df_slab      = 4
+  ),
+  class = "b"
+)
+
+# Fitting the model
+fit_horseshoe <- brm(
+  formula = stage ~ .,
+  data    = data_df,
+  family  = brms::cumulative(link = "logit"),   ## cumulative exists in another package so brms:: is needed here.
+  prior   = hs_prior,
+  chains  = 4,
+  cores   = 4,
+  iter    = 4000, 
+  warmup  = 2000,
+  seed    = 123,
+  control = list(adapt_delta = 0.95)
+)
+
+summary(fit_horseshoe)
+
+# Extract 95% HDI / summary for regression coefficients (beta)
+summarise_draws(
+  as_draws_df(fit_horseshoe, variable = "^b_", regex = TRUE),
+  "mean", 
+  "sd",
+  q2.5  = ~quantile(.x, 0.025),
+  q97.5 = ~quantile(.x, 0.975),
+  "rhat", 
+  "ess_bulk", 
+  "ess_tail"
+)
+```
+
+```{r Hdi intervals, results="asis"}
+draws_df <- as_draws_df(fit_horseshoe)
+
+beta_cols <- grep("^b_", names(draws_df), value = TRUE)
+predictor_names <- sub("^b_", "", beta_cols)
+
+rows <- map2_dfr(beta_cols, predictor_names, function(col_name, pred_name) {
+  d <- draws_df[[col_name]]
+  
+  # Calculate 95% HDI using bayestestR
+  hdi_interval <- bayestestR::hdi(d, ci = 0.95)
+  
+  tibble(
+    predictor = pred_name,
+    mean      = mean(d),
+    hdi_lo    = hdi_interval$CI_low,
+    hdi_hi    = hdi_interval$CI_high,
+    p_dir     = max(mean(d > 0), mean(d < 0)),
+    p_in_rope = mean(abs(d) < 0.18)
+  )
+})
+
+sel <- rows %>% tibble::column_to_rownames("predictor")
+
+# Variable inclusion decision rule based on HDI cross-zero check
+sel$keep <- (sel$hdi_lo > 0) | (sel$hdi_hi < 0)
+
+# Display sorted results rounded to 3 decimal places
+sel_sorted <- sel %>% 
+  arrange(desc(abs(mean))) %>% 
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+
+knitr::kable(sel_sorted, digits = 3, caption = "Horseshoe posterior coefficient summary")
+```
+
+## Convergence diagnostics and hyperparameter summary
+
+```{r Convergance Diagnostics}
+mcmc_check(fit_horseshoe, "Horseshoe (screening, p0=5)")
+
+# Hyperparameters and cutpoints (in brms ordinal models the cutpoints are b_Intercept[1], b_Intercept[2], ...)
+summ <- summarise_draws(
+  draws_df,
+  "mean", "sd",
+  ~ quantile(.x, probs = c(0.025, 0.25, 0.50, 0.75, 0.975))
+)
+print(as.data.frame(dplyr::filter(summ, variable %in% c("hs_global", "lp__") |
+                                    grepl("b_Intercept", variable))))
+```
+
+
+# 4. Reduced Models and LOO comparison
+
+```{r Helper Function}
+fit_reduced <- function(Xm, y, prior_sd = 1.0, seed = 123) {
+  # Combine response variable (as ordered factor) with predictor dataframe
+  data_df <- cbind(
+    stage = factor(y, ordered = TRUE), 
+    as.data.frame(Xm)
+  )
+  
+  priors <- c(
+    set_prior(sprintf("normal(0, %f)", prior_sd), class = "b")
+  )
+  
+  # Fit Ordinal Logit (Cumulative Logit) model
+  fit <- brm(
+    formula = stage ~ .,
+    data    = data_df,
+    family  = brms::cumulative(link = "logit"), 
+    prior   = priors,
+    chains  = 4,
+    cores   = 4,
+    iter    = 4000,    #
+    warmup  = 2000,
+    seed    = seed,
+    control = list(adapt_delta = 0.9),
+    refresh = 0
+  )
+  
+  return(fit)
+}
+```
+
+```{r Selection Candidit Models}
+# Restandaredizing
+sod_lin <- as.vector(scale(df$sod))
+
+# Define candidate predictor
+candidates <- list(
+  "A: pcv + age"              = Xs[, c("pcv", "age"), drop = FALSE],
+  "B: pcv + age + htn"        = Xs[, c("pcv", "age", "htn"), drop = FALSE],
+  "C: B + sodium (3 dummies)" = Xs[, c("pcv", "age", "htn", "sod_1", "sod_3", "sod_4"), drop = FALSE],
+  "D: B + sodium (linear)"    = cbind(Xs[, c("pcv", "age", "htn"), drop = FALSE], sod_linear = sod_lin)
+)
+
+# Fit reduced models and store alongside full horseshoe model
+fits <- list(full_horseshoe = fit_horseshoe)
+
+for (name in names(candidates)) {
+  cat("fitting", name, "\n")
+  fits[[name]] <- fit_reduced(Xm = candidates[[name]], y = df$stage)
+}
+
+```
+```{r Comparison, results="asis"}
+# Convergence diagnostics per model (the full horseshoe was checked in section 3)
+for (name in setdiff(names(fits), "full_horseshoe")) {
+  mcmc_check(fits[[name]], name)
+}
+
+# Pareto-k reliability check (k > 0.7 indicates unreliable LOO estimates)
+loo_list <- list()
+for (name in names(fits)) {
+  l <- loo(fits[[name]])
+  loo_list[[name]] <- l
+  
+  elpd <- l$estimates["elpd_loo", "Estimate"]
+  k_gt_07 <- sum(l$diagnostics$pareto_k > 0.7)
+  
+  cat(sprintf("%-28s | elpd_loo: %.2f | #k>0.7: %d\n", name, elpd, k_gt_07))
+}
+
+# Model comparison table and plot
+cmp <- loo_compare(loo_list)
+
+knitr::kable(as.data.frame(cmp), digits = 2, caption = "Reduced-model PSIS-LOO comparison")
+
+# Equivalent to az.plot_compare(cmp)
+plot(cmp)
+```
+
+
+## MCMC diagnostic plots for model D
+
+R-hat, effective sample size ratio, trace, rank, autocorrelation and energy plots for the slopes and cutpoints of model D.
+
+```{r mcmc-plots-D, fig.height=8}
+fit_D    <- fits[["D: B + sodium (linear)"]]
+pars_D   <- "^b_"
+
+rhat_D <- brms::rhat(fit_D)
+rhat_D <- rhat_D[grepl(pars_D, names(rhat_D))]
+neff_D <- brms::neff_ratio(fit_D)
+neff_D <- neff_D[grepl(pars_D, names(neff_D))]
+
+mcmc_rhat(rhat_D) + yaxis_text(hjust = 1)
+mcmc_neff(neff_D) + yaxis_text(hjust = 1)
+
+mcmc_trace(fit_D, regex_pars = pars_D)
+mcmc_rank_overlay(fit_D, regex_pars = pars_D)
+mcmc_acf(fit_D, regex_pars = pars_D, lags = 35)
+mcmc_nuts_energy(nuts_params(fit_D))
+```
+
+
+## 5. Sensitivity analysis
+Refit the horseshoe model over p0 ∈ {3, 5, 8} and slab scale ∈ {1, 2, 4}, and tabulate inclusion probability, posterior mean, and probability of direction for each setting.
+
+```{r Sensitivity Analysis}
+# 1. Horseshoe Model Fitting Function
+set_horseshoe <- function(Xm, y, p0 = 5, slab_scale = 2.0, seed = 123) {
+  n <- nrow(Xm)
+  D <- ncol(Xm)
+  sigma_pseudo <- 2.0
+  tau0 <- (p0 / (D - p0)) * (sigma_pseudo / sqrt(n))
+  
+  # Combine ordered factor outcome_ and standardized predictor matrix
+  data_df <- cbind(stage = factor(y, ordered = TRUE), as.data.frame(Xm))
+  
+  # Define regularized horseshoe prior matching the PyMC parameterization
+  hs_prior <- set_prior(
+    horseshoe(
+      scale_global = tau0,
+      scale_slab   = slab_scale,
+      df           = 1,
+      df_global    = 1,
+      df_slab      = 4
+    ),
+    class = "b"
+  )
+  
+  fit <- brm(
+    formula = stage ~ .,
+    data    = data_df,
+    family  = cumulative(link = "logit"),
+    prior   = hs_prior,
+    chains  = 4,
+    cores   = 4,
+    iter    = 4000,
+    warmup  = 2000,
+    seed    = seed,
+    control = list(adapt_delta = 0.95),
+    refresh = 0
+  )
+  
+  return(fit)
+}
+
+# Variable Selection & Shrinkage Summary Function
+summarize_selection <- function(fit, n, rope = 0.18) {
+  draws <- as_draws_df(fit)
+  
+  # Identify coefficient columns (starts with b_, excluding ordinal cutpoints)
+  beta_cols <- grep("^b_", names(draws), value = TRUE)
+  beta_cols <- setdiff(beta_cols, grep("^b_Intercept", beta_cols, value = TRUE))
+  pred_names <- sub("^b_", "", beta_cols)
+  
+  # Extract Horseshoe global and slab scale parameters if stored by Stan
+  has_hs <- "hs_global" %in% names(draws)
+  tau_draws <- if (has_hs) draws$hs_global else NULL
+  c2_draws  <- if ("hs_c2" %in% names(draws)) draws$hs_c2 else if ("hs_slab_c2" %in% names(draws)) draws$hs_slab_c2 else 1.0
+  
+  rows <- lapply(seq_along(beta_cols), function(j) {
+    col_name  <- beta_cols[j]
+    pred_name <- pred_names[j]
+    d         <- draws[[col_name]]
+    
+    # 95% HDI
+    hdi_res <- bayestestR::hdi(d, ci = 0.95)
+    
+    # Inclusion probability (effective shrinkage parameter m_eff calculation)
+    local_col <- paste0("hs_local[", j, "]")
+    incl_val  <- if (has_hs && local_col %in% names(draws)) {
+      lam <- draws[[local_col]]
+      lt  <- sqrt((c2_draws * lam^2) / (c2_draws + tau_draws^2 * lam^2))
+      mean(1 - 1 / (1 + n * tau_draws^2 * lt^2 / 4))
+    } else {
+      NA_real_
+    }
+    
+    data.frame(
+      predictor = pred_name,
+      mean      = mean(d),
+      hdi_lo    = hdi_res$CI_low,
+      hdi_hi    = hdi_res$CI_high,
+      p_dir     = max(mean(d > 0), mean(d < 0)),
+      p_in_rope = mean(abs(d) < rope),
+      inclusion = incl_val,
+      row.names = NULL,
+      stringsAsFactors = FALSE
+    )
+  })
+  
+  res <- do.call(rbind, rows)
+  rownames(res) <- res$predictor
+  return(res)
+}
+
+# 3. Sensitivity Grid Execution Loop
+settings <- list(
+  "p0=3"   = list(p0 = 3, slab_scale = 2.0),
+  "p0=5"   = list(p0 = 5, slab_scale = 2.0),
+  "p0=8"   = list(p0 = 8, slab_scale = 2.0),
+  "slab=1" = list(p0 = 5, slab_scale = 1.0),
+  "slab=4" = list(p0 = 5, slab_scale = 4.0)
+)
+
+hs_fits <- list()
+hs_tabs <- list()
+
+for (label in names(settings)) {
+  cat("fitting", label, "\n")
+  kw <- settings[[label]]
+  
+  # Fit candidate horseshoe model
+  fit_m <- set_horseshoe(Xm = Xs, y = df$stage, p0 = kw$p0, slab_scale = kw$slab_scale)
+  hs_fits[[label]] <- fit_m
+  hs_tabs[[label]] <- summarize_selection(fit_m, n = nrow(Xs))
+  
+  mcmc_check(fit_m, paste("Horseshoe", label))
+}
+
+# 4. Construct Output Comparison Data Frames
+labels <- names(settings)
+
+# Inclusion probability matrix (sorted by 'p0=5' descending)
+incl <- as.data.frame(sapply(labels, function(k) hs_tabs[[k]]$inclusion))
+rownames(incl) <- rownames(hs_tabs[["p0=5"]])
+sort_order <- order(incl[["p0=5"]], decreasing = TRUE)
+incl <- incl[sort_order, , drop = FALSE]
+
+# Posterior mean beta matrix (matching inclusion matrix ordering)
+means <- as.data.frame(sapply(labels, function(k) hs_tabs[[k]]$mean))
+rownames(means) <- rownames(hs_tabs[["p0=5"]])
+means <- means[rownames(incl), , drop = FALSE]
+
+# Probability of direction matrix (matching inclusion matrix ordering)
+pdirs <- as.data.frame(sapply(labels, function(k) hs_tabs[[k]]$p_dir))
+rownames(pdirs) <- rownames(hs_tabs[["p0=5"]])
+pdirs <- pdirs[rownames(incl), , drop = FALSE]
+
+cat("\nInclusion probability\n")
+print(round(incl, 2))
+
+cat("\nPosterior mean beta\n")
+print(round(means, 2))
+
+cat("\nProbability of direction\n")
+print(round(pdirs, 3))
+
+```
+
+Sensitivity case: add blood urea back into the horseshoe model to show how it absorbs the other effects.
+
+```{r}
+# 1. Standardize 'bu' and replace/assign it in the predictor matrix
+Xs_bu <- Xs
+Xs_bu$bu <- as.vector(scale(df$bu))
+
+# 2. Fit the Horseshoe model on the updated predictor set
+fit_bu <- set_horseshoe(Xm = Xs_bu, y = df$stage, p0 = 5)
+mcmc_check(fit_bu, "Horseshoe + urea")
+
+# 3. Summarize selection metrics across predictors
+tab_bu <- summarize_selection(fit_bu, n = nrow(Xs_bu))
+
+# 4. Sort by inclusion probability (descending), take top 8 rows, and round to 3 decimals
+tab_bu %>%
+  arrange(desc(inclusion)) %>%
+  head(8) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+  print()
+
+```
+
+Prior sensitivity for model D: refit with Normal prior SD of 0.5, 1, and 2.5 and compare estimates and LOO.
+
+```{r}
+# 1. Select Model D predictors
+XD <- candidates[["D: B + sodium (linear)"]]
+
+# 2. Fit sensitivity models across prior SD values
+sd_values <- c(0.5, 1.0, 2.5)
+D_fits <- list()
+
+for (s in sd_values) {
+  label <- paste0("sd=", s)
+  cat("fitting", label, "\n")
+  D_fits[[label]] <- fit_reduced(Xm = XD, y = df$stage, prior_sd = s)
+  mcmc_check(D_fits[[label]], paste("Model D, prior SD", s))
+}
+
+# 3. Extract parameter summaries (Mean and 95% HDI) into a wide comparison table
+get_param_summary <- function(fit) {
+  draws <- as_draws_df(fit)
+  
+  # Select regression slopes (excluding ordinal intercept cutpoints)
+  beta_cols <- grep("^b_", names(draws), value = TRUE)
+  beta_cols <- setdiff(beta_cols, grep("^b_Intercept", beta_cols, value = TRUE))
+  
+  map_dfr(beta_cols, function(col) {
+    d <- draws[[col]]
+    hdi_res <- bayestestR::hdi(d, ci = 0.95)
+    tibble(
+      predictor = sub("^b_", "", col),
+      mean = mean(d),
+      `hdi_2.5%` = hdi_res$CI_low,
+      `hdi_97.5%` = hdi_res$CI_high
+    )
+  })
+}
+
+# Combine metrics side-by-side across sensitivity priors
+tab_list <- lapply(names(D_fits), function(k) {
+  res <- get_param_summary(D_fits[[k]])
+  # Prefix column names with prior setting label
+  colnames(res)[-1] <- paste0(k, "_", colnames(res)[-1])
+  res
+})
+
+# Merge into a single wide comparison data frame
+tab <- reduce(tab_list, left_join, by = "predictor") %>%
+  tibble::column_to_rownames("predictor") %>%
+  mutate(across(everything(), ~ round(.x, 2)))
+
+print(tab)
+
+# 4. Print LOO scores for prior sensitivity models
+for (k in names(D_fits)) {
+  l <- loo(D_fits[[k]])
+  elpd <- l$estimates["elpd_loo", "Estimate"]
+  cat(sprintf("%s | elpd_loo: %.2f\n", k, elpd))
+}
+```
+
+# 6. Model Checking
+Posterior predictive check for model D: simulate stage from the fitted model and compare with the observed counts overall, the mean stage (Bayesian p-value), and stage counts within hypertension groups.
+
+```{r}
+# 1. Generate posterior predictive samples
+fit_D <- fits[["D: B + sodium (linear)"]]
+
+# Extract observed target vector (0 to 4)
+y_obs <- as.numeric(as.character(df$stage))
+stages <- 0:4
+
+# posterior_predict() returns an S x N matrix of sampled draw categories (1 to 5)
+y_rep_raw <- posterior_predict(fit_D)
+
+# Map matrix values back to numeric stage levels (0 to 4)
+stage_levels <- as.numeric(levels(factor(df$stage, ordered = TRUE)))
+y_rep <- matrix(stage_levels[y_rep_raw], nrow = nrow(y_rep_raw), ncol = ncol(y_rep_raw))
+
+# --- (a) Overall stage counts ---
+# Observed counts across stages
+obs_counts <- table(factor(y_obs, levels = stages))
+
+# Posterior predictive counts per stage across draws (S x 5 matrix)
+rep_counts <- t(apply(y_rep, 1, function(draw) {
+  table(factor(draw, levels = stages))
+}))
+
+rep_mean <- colMeans(rep_counts)
+rep_ci   <- apply(rep_counts, 2, quantile, probs = c(0.025, 0.975))
+
+plot_df <- data.frame(
+  stage_num   = stages,
+  stage_label = paste("Stage", stages + 1),
+  observed    = as.numeric(obs_counts),
+  rep_mean    = rep_mean,
+  rep_lo      = rep_ci[1, ],
+  rep_hi      = rep_ci[2, ]
+)
+
+# Plot overall stage distribution: observed vs. posterior predictive intervals
+ggplot(plot_df, aes(x = stage_label)) +
+  geom_col(aes(y = observed, fill = "Observed"), alpha = 0.5, width = 0.6) +
+  geom_point(aes(y = rep_mean, color = "Posterior Predictive Mean & 95% CI"), size = 3) +
+  geom_errorbar(aes(ymin = rep_lo, ymax = rep_hi, color = "Posterior Predictive Mean & 95% CI"), width = 0.2) +
+  scale_fill_manual(values = c("Observed" = "gray50"), name = NULL) +
+  scale_color_manual(values = c("Posterior Predictive Mean & 95% CI" = "black"), name = NULL) +
+  labs(x = NULL, y = "Patients", title = "Posterior Predictive Check: CKD Stage Distribution") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# --- (b) Summary statistic: mean stage & Bayesian p-value ---
+t_obs <- mean(y_obs)
+t_rep <- rowMeans(y_rep)
+
+t_rep_mean <- mean(t_rep)
+t_rep_ci   <- quantile(t_rep, probs = c(0.025, 0.975))
+bayes_p    <- mean(t_rep >= t_obs)
+
+cat(sprintf("observed mean stage: %.3f | predicted mean (95%%): %.3f [%.3f, %.3f] | Bayesian p: %.3f\n",
+            t_obs, t_rep_mean, t_rep_ci[1], t_rep_ci[2], bayes_p))
+
+# --- (c) Subgroup check: stage distribution by hypertension ---
+htn_vals <- df$htn
+
+for (g in c(0, 1)) {
+  m <- (htn_vals == g)
+  
+  # Observed counts for subgroup g
+  obs_g <- table(factor(y_obs[m], levels = stages))
+  
+  # Posterior predictive count matrix for subgroup g
+  rep_g <- t(apply(y_rep[, m, drop = FALSE], 1, function(draw) {
+    table(factor(draw, levels = stages))
+  }))
+  
+  ci_g <- apply(rep_g, 2, quantile, probs = c(0.025, 0.975))
+  lo_g <- round(ci_g[1, ])
+  hi_g <- round(ci_g[2, ])
+  
+  cat(sprintf("htn=%d: observed c(%s) | 95%% predictive lo c(%s) hi c(%s)\n",
+              g,
+              paste(obs_g, collapse = ", "),
+              paste(lo_g, collapse = ", "),
+              paste(hi_g, collapse = ", ")))
+}
+```
+Crosstabs of CKD class by stage and by hypertension (shows the controls sit mostly in stages 1–2 and are all normotensive).
+
+```{r}
+# Crosstab of class vs. stage
+print(table(class = df[["class"]], stage = df[["stage"]]))
+
+# Crosstab of class vs. htn
+print(table(class = df[["class"]], htn = df[["htn"]]))
+```
+
+# 7. Frequentist comparison (final model)
+Fit the frequentist ordinal logit on the same four variables, compare estimates and interval widths with model D, and compare leave-one-out log predictive scores.
+
+```{r}
+# Prepare combined data frame for candidate model D
+data_D <- cbind(stage = factor(df$stage, ordered = TRUE), as.data.frame(XD))
+pred_names <- colnames(XD)
+
+# 1. Fit Frequentist Ordinal Logistic Regression (using MASS::polr)
+fit_freq <- polr(stage ~ ., data = data_D, method = "logistic", Hess = TRUE)
+
+# Extract frequentist point estimates and 95% asymptotic confidence intervals
+freq_est <- coef(fit_freq)[pred_names]
+freq_ci  <- confint.default(fit_freq)[pred_names, ]
+
+freq_df <- data.frame(
+  predictor = pred_names,
+  freq_est  = freq_est,
+  freq_lo   = freq_ci[, 1],
+  freq_hi   = freq_ci[, 2],
+  row.names = NULL
+)
+
+# 2. Extract Bayesian posterior summary (Mean & 95% HDI)
+bayes_draws <- as_draws_df(fits[["D: B + sodium (linear)"]])
+
+bayes_df <- map_dfr(pred_names, function(p) {
+  col <- paste0("b_", p)
+  d   <- bayes_draws[[col]]
+  hdi_res <- bayestestR::hdi(d, ci = 0.95)
+  
+  tibble(
+    predictor  = p,
+    bayes_mean = mean(d),
+    bayes_lo   = hdi_res$CI_low,
+    bayes_hi   = hdi_res$CI_high
+  )
+})
+
+# 3. Combine metrics & calculate interval widths
+comp_tab <- left_join(freq_df, bayes_df, by = "predictor") %>%
+  mutate(
+    freq_width  = freq_hi - freq_lo,
+    bayes_width = bayes_hi - bayes_lo
+  ) %>%
+  tibble::column_to_rownames("predictor") %>%
+  mutate(across(everything(), ~ round(.x, 2)))
+
+print(comp_tab)
+
+# 4. Frequentist Exact Leave-One-Out (LOO) CV loop vs. Bayesian PSIS-LOO
+n_obs <- nrow(data_D)
+lp_freq <- numeric(n_obs)
+
+for (i in seq_len(n_obs)) {
+  # Fit frequentist model on N - 1 training rows
+  fit_i <- polr(stage ~ ., data = data_D[-i, ], method = "logistic", Hess = FALSE)
+  
+  # Predict stage probabilities for held-out row i
+  probs_i <- predict(fit_i, newdata = data_D[i, , drop = FALSE], type = "probs")
+  
+  # Extract predicted log-probability for the true observed stage
+  obs_stage <- as.character(data_D$stage[i])
+  lp_freq[i] <- log(probs_i[obs_stage])
+}
+
+freq_loo_elpd <- sum(lp_freq)
+
+# Extract Bayesian PSIS-LOO ELPD score
+l_bayes <- loo(fits[["D: B + sodium (linear)"]])
+bayes_loo_elpd <- l_bayes$estimates["elpd_loo", "Estimate"]
+
+cat(sprintf("Frequentist LOO elpd: %.2f\n", freq_loo_elpd))
+cat(sprintf("Bayesian LOO elpd   : %.2f\n", bayes_loo_elpd))
+
+```
+
+Proportional-odds check: separate Bayesian logistic regressions at each stage boundary, plotted against the pooled estimate (red dashed line). Points near the line support the assumption.
+
+```{r}
+# Extract observed target (0 to 4) and predictor names
+y_obs <- as.numeric(as.character(df$stage))
+pred_names <- colnames(XD)
+
+# 1. Fit separate binary logistic models across cumulative boundaries
+boundary_rows <- list()
+
+for (k in 0:3) {
+  boundary_label <- paste0("≥", k + 2)
+  cat("Fitting binary model for boundary", boundary_label, "\n")
+  
+  # Dichotomize outcome: yk = 1 if stage > k (i.e., stage >= k + 2 in 1-based indexing)
+  yk <- as.numeric(y_obs > k)
+  data_k <- cbind(yk = yk, as.data.frame(XD))
+  
+  # Binary logistic model matching PyMC Normal priors
+  b_priors <- c(
+    set_prior("normal(0, 2.5)", class = "Intercept"),
+    set_prior("normal(0, 1)", class = "b")
+  )
+  
+  fit_k <- brm(
+    formula = yk ~ .,
+    data    = data_k,
+    family  = bernoulli(link = "logit"),
+    prior   = b_priors,
+    chains  = 4,
+    iter    = 3000,
+    warmup  = 1500,
+    seed    = 123,
+    control = list(adapt_delta = 0.90),
+    refresh = 0
+  )
+  
+  mcmc_check(fit_k, paste("Boundary", boundary_label))
+  draws_k <- as_draws_df(fit_k)
+  
+  for (p in pred_names) {
+    col <- paste0("b_", p)
+    d   <- draws_k[[col]]
+    hdi_res <- bayestestR::hdi(d, ci = 0.95)
+    
+    boundary_rows[[length(boundary_rows) + 1]] <- tibble(
+      boundary  = boundary_label,
+      predictor = p,
+      mean      = mean(d),
+      lo        = hdi_res$CI_low,
+      hi        = hdi_res$CI_high
+    )
+  }
+}
+
+th <- bind_rows(boundary_rows)
+
+# 2. Extract pooled proportional-odds slopes from Model D
+draws_pooled <- as_draws_df(fits[["D: B + sodium (linear)"]])
+
+pooled_df <- map_dfr(pred_names, function(p) {
+  col <- paste0("b_", p)
+  tibble(
+    predictor   = p,
+    pooled_mean = mean(draws_pooled[[col]])
+  )
+})
+
+# Merge boundary results with pooled estimates
+th_merged <- left_join(th, pooled_df, by = "predictor")
+th_merged$boundary <- factor(th_merged$boundary, levels = c("≥2", "≥3", "≥4", "≥5"))
+
+# 3. Plot boundary estimates vs. pooled proportional-odds line
+ggplot(th_merged, aes(x = boundary, y = mean)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), color = "#1F77B4", size = 0.5) +
+  geom_hline(aes(yintercept = pooled_mean, linetype = "proportional-odds estimate"), 
+             color = "red") +
+  scale_linetype_manual(name = NULL, values = c("proportional-odds estimate" = "dashed")) +
+  facet_wrap(~ predictor, scales = "free_y", ncol = 4) +
+  labs(
+    title = "Proportional Odds Assumption Check",
+    x     = "Cutpoint Boundary",
+    y     = "Log-Odds Slope Estimate"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    strip.text      = element_text(face = "bold", size = 10)
+  )
+```
+
+CKD-only sensitivity analysis: helper that handles a subset where stages may be missing, then refit model D on the 127 CKD patients using the full-sample standardization.
+
+```{r}
+
+fit_reduced_y <- function(Xm, y_obs, prior_sd = 1.0, seed = 123) {
+  # Re-level stage to an ordered factor based on unique observed levels
+  data_df <- cbind(
+    stage = factor(y_obs, ordered = TRUE),
+    as.data.frame(Xm)
+  )
+  
+  prior_spec <- set_prior(paste0("normal(0, ", prior_sd, ")"), class = "b")
+  
+  fit <- brm(
+    formula = stage ~ .,
+    data    = data_df,
+    family  = cumulative(link = "logit"),
+    prior   = prior_spec,
+    chains  = 4,
+    cores   = 4,
+    iter    = 4000,
+    warmup  = 2000,
+    seed    = seed,
+    control = list(adapt_delta = 0.90),
+    refresh = 0
+  )
+  
+  return(fit)
+}
+
+mask  <- (df$`class` == 1)
+y_obs <- df$stage
+
+cat(sprintf("CKD-only n = %d | stages present: %s\n", 
+            sum(mask), 
+            paste(sort(unique(y_obs[mask])), collapse = " ")))
+
+fit_ckd <- fit_reduced_y(Xm = XD[mask, , drop = FALSE], y_obs = y_obs[mask])
+mcmc_check(fit_ckd, "Model D, CKD patients only")
+
+s_ckd <- summarise_draws(
+  as_draws_df(fit_ckd, variable = c("^b_", "^b_Intercept"), regex = TRUE),
+  "mean", "sd",
+  q2.5  = ~quantile(.x, 0.025),
+  q97.5 = ~quantile(.x, 0.975),
+  "rhat", "ess_bulk"
+)
+
+print(as.data.frame(s_ckd), digits = 3)
+```
+
+
+# 8. Report figures
+Forest plot of the model D coefficients, and predicted stage probabilities across hematocrit for patients without and with hypertension (age and sodium held at their means).
+
+```{r}
+fit_D <- fits[["D: B + sodium (linear)"]]
+
+# Forest plot of regression slope coefficients (beta)
+mcmc_plot(fit_D, variable = "^b_", regex = TRUE, type = "intervals", prob = 0.95)
+
+# Predict stage probabilities across pcv grid by hypertension status
+grid_pcv <- seq(-2, 2, length.out = 40)
+htn_mean <- mean(df$htn)
+htn_sd   <- sd(df$htn)
+
+# Build prediction grid for htn = 0 and htn = 1 holding other covariates at mean (0)
+make_grid <- function(h_val) {
+  df_grid <- data.frame(pcv = grid_pcv)
+  
+  # Fill non-pcv predictors in XD
+  for (col in colnames(XD)) {
+    if (col == "pcv") next
+    if (col == "htn") {
+      # Set to standardized htn value matching python (h - mean) / sd
+      df_grid[[col]] <- (h_val - htn_mean) / htn_sd
+    } else {
+      df_grid[[col]] <- 0.0 # Age, Sodium, etc. held at standardized mean
+    }
+  }
+  df_grid$htn_label <- paste("htn =", h_val)
+  return(df_grid)
+}
+
+grid_data <- bind_rows(make_grid(0), make_grid(1))
+
+# Extract expected category probabilities P(Y = k) using brms::fitted()
+# Returns an N x 4 x K array (N = rows, 4 = summary stats, K = ordinal categories)
+probs_array <- fitted(fit_D, newdata = grid_data, scale = "response")
+probs_mat   <- probs_array[, "Estimate", ]
+colnames(probs_mat) <- paste("Stage", 1:ncol(probs_mat))
+
+# Combine predictions with grid metadata and format for ggplot stacked area plot
+plot_df <- cbind(grid_data, as.data.frame(probs_mat)) %>%
+  pivot_longer(
+    cols = starts_with("Stage"),
+    names_to = "Stage",
+    values_to = "Probability"
+  )
+
+# Stacked area plot (equivalent to matplotlib stackplot)
+ggplot(plot_df, aes(x = pcv, y = Probability, fill = Stage)) +
+  geom_area(position = "stack", alpha = 0.85) +
+  facet_wrap(~ htn_label) +
+  scale_fill_brewer(palette = "Blues", direction = 1) +
+  labs(
+    x = "pcv (SD from mean)",
+    y = "Predicted probability",
+    title = "Predicted CKD Stage Probabilities Across PCV by Hypertension"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+Frequentist screening comparison: unpenalized 22-predictor ordinal logit with p-values, side by side with the horseshoe means, and its leave-one-out score.
+
+```{r}
+# Prepare full standardized predictor dataset
+data_full <- cbind(stage = factor(df$stage, ordered = TRUE), as.data.frame(Xs))
+pred_names_full <- colnames(Xs)
+
+# Fit Frequentist Full Ordinal Logistic Model
+fit_freq_full <- clm(stage ~ ., data = data_full, link = "logit")
+
+# Extract coefficients, standard errors, and calculate Wald z-test p-values
+sum_fit <- summary(fit_freq_full)$coefficients
+coef_matrix <- sum_fit[pred_names_full, , drop = FALSE]
+
+freq_est <- coef_matrix[, "Estimate"]
+se       <- coef_matrix[, "Std. Error"]
+z_stat   <- coef_matrix[, "z value"] 
+p_values <- 2 * (1 - pnorm(abs(z_stat)))
+
+# Asymptotic 95% confidence intervals
+freq_ci <- confint.default(fit_freq_full)[pred_names_full, ]
+
+# Extract Bayesian posterior means from the 22-variable horseshoe model
+draws_hs <- as_draws_df(fit_horseshoe)
+hs_means <- map_dbl(pred_names_full, function(p) {
+  col <- paste0("b_", p)
+  mean(draws_hs[[col]])
+})
+
+# Assemble summary dataframe, sort by p-value ascending, and round
+full_tab <- data.frame(
+  predictor = pred_names_full,
+  freq_est  = freq_est,
+  lo        = freq_ci[, 1],
+  hi        = freq_ci[, 2],
+  p         = p_values,
+  hs_mean   = hs_means,
+  row.names = NULL
+) %>%
+  arrange(p) %>%
+  tibble::column_to_rownames("predictor") %>%
+  mutate(across(everything(), ~ round(.x, 3)))
+
+print(full_tab)
+
+# 3. Exact Leave-One-Out (LOO) CV for full Frequentist model
+n_obs <- nrow(data_full)
+lp_freq_full <- numeric(n_obs)
+
+for (i in seq_len(n_obs)) {
+  # Fit frequentist model on N - 1 observations
+  fit_i <- clm(stage ~ ., data = data_full[-i, ], link = "logit")
+  
+  # Drop 'stage' from newdata so predict() returns a named matrix of all categories
+  newdata_i <- data_full[i, names(data_full) != "stage", drop = FALSE]
+  probs_i <- predict(fit_i, newdata = newdata_i, type = "prob")$fit
+  
+  # Log-predictive probability of the observed stage
+  obs_stage <- as.character(data_full$stage[i])
+  lp_freq_full[i] <- log(probs_i[1, obs_stage])
+}
+
+freq_full_elpd <- sum(lp_freq_full)
+
+cat(sprintf("Frequentist full-model LOO elpd: %.2f (horseshoe full: -244.43, model D: -239.72)\n", 
+            freq_full_elpd))
+```
+
+# 9. Possible extension
+
+Using the priors we originally found for sodium as a more complex set of priors (This model does perform worse than the models above, it seems our data indicates a more linear relationship between sodium and CKD stage)
+
+The models above I used uninformative priors throughout the procedure so I could compare them to the priors that we selected via our research into previous literature. It seems the sodium priors we found make for a worse model. (We could use this comparison for the extension part of the project).
+
+```{r}
+# 1. Build df_bayes with explicit 0/1 columns using your exact cutoffs (sod == 4 is baseline)
+df_bayes <- df %>%
+  dplyr::select(age, pcv, htn, sod, stage) %>%
+  mutate(
+    stage = ordered(stage),
+    sod_1 = as.numeric(sod <= 3),
+    sod_3 = as.numeric(sod == 5),
+    sod_4 = as.numeric(sod >= 6)
+  )
+
+# 2. Center predictors from df_bayes (not df)
+final_cols <- c("pcv", "age", "htn", "sod_1", "sod_3", "sod_4")
+X_centered <- as.data.frame(scale(df_bayes[, final_cols], center = TRUE, scale = FALSE))
+data_df    <- cbind(stage = df_bayes$stage, X_centered)
+
+# 3. Informative priors model
+priors_inf <- c(
+  prior(normal(-0.75, 0.40), class = b, coef = pcv),
+  prior(normal( 0.00, 0.50), class = b, coef = age),
+  prior(normal( 0.00, 2.50), class = b, coef = htn),
+  prior(normal( 0.37, 0.20), class = b, coef = sod_1),
+  prior(normal( 0.16, 0.20), class = b, coef = sod_3),
+  prior(normal( 0.20, 0.20), class = b, coef = sod_4)
+)
+
+fit_inf <- brm(
+  formula = stage ~ .,
+  data    = data_df,
+  family  = cumulative(link = "logit"),
+  prior   = priors_inf,
+  chains  = 4,
+  cores   = 4,
+  iter    = 4000,
+  warmup  = 2000,
+  seed    = 123,
+  control = list(adapt_delta = 0.90)
+)
+
+# 4. Weak priors model
+fit_weak <- update(
+  fit_inf,
+  prior = prior(normal(0, 2.5), class = b),
+  seed  = 123
+)
+
+
+# 1. Convergence Diagnostics
+mcmc_check(fit_inf,  "Section 9: literature priors")
+mcmc_check(fit_weak, "Section 9: weak priors")
+
+# 2. Prior-Posterior Summary & Prior-Data Conflict Metric
+r_priors <- list(
+  "pcv"   = c(-0.75, 0.40),
+  "age"   = c( 0.00, 0.50),
+  "htn"   = c( 0.00, 2.50),
+  "sod_1" = c( 0.37, 0.20),
+  "sod_3" = c( 0.16, 0.20),
+  "sod_4" = c( 0.20, 0.20)
+)
+
+draws_inf  <- as_draws_df(fit_inf)
+draws_weak <- as_draws_df(fit_weak)
+
+rows <- map_dfr(final_cols, function(c) {
+  bi <- draws_inf[[paste0("b_", c)]]
+  bw <- draws_weak[[paste0("b_", c)]]
+  
+  m0 <- r_priors[[c]][1]
+  s0 <- r_priors[[c]][2]
+  
+  hdi_i <- bayestestR::hdi(bi, ci = 0.95)
+  hdi_w <- bayestestR::hdi(bw, ci = 0.95)
+  
+  conflict_z <- (mean(bw) - m0) / sqrt(s0^2 + var(bw))
+  
+  tibble(
+    predictor       = c,
+    prior           = sprintf("N(%.2f, %.2f)", m0, s0),
+    post_inf        = mean(bi),
+    hdi_inf         = sprintf("[%.2f, %.2f]", hdi_i$CI_low, hdi_i$CI_high),
+    post_weak       = mean(bw),
+    hdi_weak        = sprintf("[%.2f, %.2f]", hdi_w$CI_low, hdi_w$CI_high),
+    OR_per_unit_inf = exp(mean(bi)),
+    conflict_z      = conflict_z
+  )
+})
+
+tab_summary <- rows %>%
+  tibble::column_to_rownames("predictor") %>%
+  mutate(across(c(post_inf, post_weak, OR_per_unit_inf, conflict_z), ~ round(.x, 2)))
+
+print(tab_summary)
+
+# 3. Comparative Forest Plot (slopes only)
+target_pars <- paste0("b_", final_cols)
+df_inf  <- mcmc_intervals_data(fit_inf, pars = target_pars)  %>% mutate(model = "literature priors")
+df_weak <- mcmc_intervals_data(fit_weak, pars = target_pars) %>% mutate(model = "weak priors")
+
+df_comb <- bind_rows(df_inf, df_weak)
+df_comb$parameter <- sub("^b_", "", df_comb$parameter)
+
+ggplot(df_comb, aes(x = m, y = parameter, color = model)) +
+  geom_pointrange(aes(xmin = ll, xmax = hh), position = position_dodge(width = 0.5)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+  labs(x = "Log-Odds Coefficient (Beta)", y = NULL, title = "Posterior Intervals: Literature vs Weak Priors") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# 4. Out-of-Sample Predictive Comparison (LOO)
+cmp2 <- loo_compare(list(
+  "Final: literature priors"  = loo(fit_inf),
+  "Final: weak priors"        = loo(fit_weak),
+  "C: weak, 3 sodium dummies" = loo(fits[["C: B + sodium (3 dummies)"]]),
+  "D: weak, linear sodium"    = loo(fits[["D: B + sodium (linear)"]])
+))
+
+print(cmp2)
+```
+
+
+```{r}
+# 1. Build X_R matching your Python columns (all numeric predictors, no stage)
+
+X_R <- df %>%
+  dplyr::select(-stage) %>%  # keep all predictors in X (or select your exact full predictor set)
+  dplyr::rename(
+    bp_dia = `bp_Diastolic`
+  ) %>%
+  dplyr::mutate(
+    bu   = as.numeric(bu),
+    sod1 = as.numeric(sod <= 3),
+    sod3 = as.numeric(sod == 5),
+    sod4 = as.numeric(sod >= 6)
+  ) %>%
+  dplyr::select(-sod)  # drop raw sod so only sod1, sod3, sod4 remain (tier 2 = baseline)
+
+# 2. Mean-center predictors (preserves raw unit scale)
+Xc <- as.data.frame(scale(X_R, center = TRUE, scale = FALSE))
+data_rmd <- cbind(stage = factor(df$stage, ordered = TRUE), Xc)
+
+# 3. Full priors: Normal(0, 2.5) default for all slopes + 6 informative overrides
+full_priors <- c(
+  prior(normal( 0.00, 2.50), class = b),
+  prior(normal( 0.37, 0.20), class = b, coef = sod1),
+  prior(normal( 0.16, 0.20), class = b, coef = sod3),
+  prior(normal( 0.20, 0.20), class = b, coef = sod4),
+  prior(normal( 0.00, 0.50), class = b, coef = age),
+  prior(normal(-0.75, 0.40), class = b, coef = pcv),
+  prior(normal( 0.25, 0.20), class = b, coef = bu)
+)
+
+# 4. Fit model
+fit_rmd <- brm(
+  formula = stage ~ .,
+  data    = data_rmd,
+  family  = cumulative(link = "logit"),
+  prior   = full_priors,
+  chains  = 4,
+  cores   = 4,
+  iter    = 4000,
+  warmup  = 2000,
+  seed    = 123,
+  control = list(adapt_delta = 0.90)
+)
+
+```
+
+
+```{r}
+mcmc_check(fit_rmd, "Informative priors (full predictors)")
+```
+
+
+```{r}
+
+# Extract posterior draws and construct summary table with 95% HDI
+draws_rmd <- as_draws_df(fit_rmd)
+beta_cols <- grep("^b_", names(draws_rmd), value = TRUE)
+
+summary_df <- map_dfr(beta_cols, function(col) {
+  d <- draws_rmd[[col]]
+  hdi_res <- bayestestR::hdi(d, ci = 0.95)
+  
+  # Remove 'b_' prefix (yielding 'Intercept[1]' or predictor names)
+  param_name <- sub("^b_", "", col)
+  
+  tibble(
+    var_name = param_name,
+    mean     = mean(d),
+    sd       = sd(d),
+    hdi_lb   = hdi_res$CI_low,
+    hdi_ub   = hdi_res$CI_high
+  )
+}) %>%
+  tibble::column_to_rownames("var_name")
+
+# Filter slopes (excluding cutpoint Intercepts)
+slopes <- summary_df[!grepl("^Intercept", rownames(summary_df)), ]
+
+# Identify credible variables whose 95% HDI excludes zero
+significant_vars <- slopes[(slopes$hdi_lb > 0) | (slopes$hdi_ub < 0), ]
+
+cat("Credible predictors (95% HDI excludes 0):\n")
+print(round(significant_vars, 3))
+
+# Print sodium tiers summary
+cat("\nSodium tier predictors:\n")
+sod_vars <- summary_df[grepl("^sod", rownames(summary_df)), ]
+print(round(sod_vars, 3))
+
+# Print age summary
+cat("\nAge predictor:\n")
+age_var <- summary_df[rownames(summary_df) == "age", ]
+print(round(age_var, 3))
+```
+
+
+```{r}
+# 1. Fit weak-prior model (reuses compiled C++ from fit_rmd, keeps same cutpoint priors)
+weak_priors <- c(
+  prior(normal( 0.000000, 2.5), class = b),
+  prior(normal(-2.000000, 2.0), class = Intercept, coef = "1"),
+  prior(normal(-0.666667, 2.0), class = Intercept, coef = "2"),
+  prior(normal( 0.666667, 2.0), class = Intercept, coef = "3"),
+  prior(normal( 2.000000, 2.0), class = Intercept, coef = "4")
+)
+
+fit_rmd_weak <- update(fit_rmd, prior = weak_priors, seed = 123, refresh = 0)
+mcmc_check(fit_rmd_weak, "Weak priors (full predictors)")
+
+# 2. Extract posterior draws for all predictors
+cols       <- setdiff(names(data_rmd), "stage")
+draws_inf  <- as_draws_df(fit_rmd)
+draws_weak <- as_draws_df(fit_rmd_weak)
+
+informative <- list(
+  sod1 = c( 0.37, 0.2),
+  sod3 = c( 0.16, 0.2),
+  sod4 = c( 0.20, 0.2),
+  age  = c( 0.00, 0.5),
+  pcv  = c(-0.75, 0.4),
+  bu   = c( 0.25, 0.2)
+)
+default_prior <- c(0.0, 2.5)
+
+# 3. Build 'extras' summary table across all predictors
+extras <- map_dfr(cols, function(c) {
+  b  <- draws_inf[[paste0("b_", c)]]
+  bw <- draws_weak[[paste0("b_", c)]]
+  pr <- if (c %in% names(informative)) informative[[c]] else default_prior
+  
+  # ci = 0.94 matches ArviZ's default HDI; change to 0.95 if you want 95% intervals
+  hdi_b <- bayestestR::hdi(b, ci = 0.94)
+  
+  tibble(
+    predictor   = c,
+    prior       = sprintf("N(%.2f, %.2f)", pr[1], pr[2]),
+    post_mean   = mean(b),
+    OR_per_unit = exp(mean(b)),
+    OR_lo       = exp(hdi_b$CI_low),
+    OR_hi       = exp(hdi_b$CI_high),
+    P_dir       = max(mean(b > 0), mean(b < 0)),
+    weak_mean   = mean(bw)
+  )
+}) %>%
+  column_to_rownames("predictor") %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+
+print(extras)
+
+# 4. Prior-data conflict table for informative priors (|z| > ~2 = disagreement)
+conf <- map_dfr(names(informative), function(c) {
+  bw <- draws_weak[[paste0("b_", c)]]
+  m0 <- informative[[c]][1]
+  s0 <- informative[[c]][2]
+  
+  tibble(
+    predictor            = c,
+    prior_mean           = m0,
+    weak_prior_posterior = mean(bw),
+    conflict_z           = (mean(bw) - m0) / sqrt(s0^2 + var(bw))
+  )
+}) %>%
+  column_to_rownames("predictor") %>%
+  round(2)
+
+print(conf)
+
+# 5. LOO model comparison
+cmp <- loo_compare(list(
+  "informative priors" = loo(fit_rmd),
+  "weak priors"        = loo(fit_rmd_weak)
+))
+
+print(cmp)
+```
+# Final Model
+
+Predictors match the significant set from the frequentist model: `htn`, `bu`, `pcv`, `age`, and sodium.
+
+Sodium enters as a single factor with 133–138 (tier 2) as the baseline. The literature priors imply a U shape (both low and high sodium are worse than the middle tier), which a single linear slope cannot represent.
+
+Priors:
+
+- Sodium tiers: informative Normal priors centred on literature log hazard ratios. **Assumption:** log HR is used as an approximation to log OR.
+- `pcv`: Normal(−0.5, 0.5), because PCV falls as CKD worsens (anemia).
+- `age`: Normal(0, 0.5), neutral.
+- All other slopes: weakly informative Normal(0, 2.5).
+
+The CmdStan backend is used because rstan's compiler output can fail inside knitr.
+
+```{r cmdstan-install, eval=FALSE}
+# One-time setup; not run when knitting.
+install.packages("cmdstanr", repos = c("https://stan-dev.r-universe.dev", getOption("repos")))
+cmdstanr::install_cmdstan()
+```
+
+```{r bayes-data}
+df_bayes <- as.data.frame(X)       # all 21 predictors from the clean frequentist model
+names(df_bayes)[names(df_bayes) == "bp (Diastolic)"] <- "bp_dia"
+df_bayes$sod <- relevel(factor(df_bayes$sod), ref = "2")
+df_bayes$stage <- ordered(y, levels = sort(unique(y)))
+
+bayes_formula <- reformulate(setdiff(names(df_bayes), "stage"), response = "stage")
+get_prior(bayes_formula, data = df_bayes, family = cumulative("logit"))
+```
+
+```{r bayes-priors}
+custom_priors <- c(
+  set_prior("normal(0.37, 0.2)", class = "b", coef = "sod1"),
+  set_prior("normal(0.16, 0.2)", class = "b", coef = "sod3"),
+  set_prior("normal(0.20, 0.2)", class = "b", coef = "sod4"),
+  set_prior("normal(0, 0.5)",    class = "b", coef = "age"),
+  set_prior("normal(-0.75, 0.4)", class = "b", coef = "pcv"),
+  set_prior("normal(0.25, 0.2)", class = "b", coef = "bu"),
+  set_prior("normal(0, 2.5)",    class = "b")
+)
+```
+
+```{r bayes-fit, cache=TRUE, results="hide"}
+
+model_bayes <- brm(
+  bayes_formula, 
+  data = df_bayes, 
+  family = cumulative("logit"),
+  prior = custom_priors,
+  iter = 4000, 
+  warmup = 2000, 
+  chains = 4, 
+  cores = 4,
+  control = list(adapt_delta = 0.9), seed = 123, refresh = 0
+)
+```
+
+## Convergence diagnostics
+
+```{r bayes-diagnostics}
+draws  <- as_draws_matrix(model_bayes)
+params <- grep("^b_", colnames(draws), value = TRUE)   # cutpoints + slopes on original scale
+
+mcmc_check(model_bayes, "Final model (all predictors)")
+```
+
+## Posterior summary
+
+95% highest-density intervals (narrowest interval covering 95% of draws).
+
+```{r bayes-summary, results="asis"}
+hdi_95 <- function(x) {
+  x <- sort(as.numeric(x[is.finite(x)]))
+  n <- length(x)
+  k <- floor(0.95 * n)
+  if (k < 1 || k >= n) return(c(NA_real_, NA_real_))
+  widths <- x[(k + 1):n] - x[1:(n - k)]
+  i <- which.min(widths)
+  c(x[i], x[i + k])
+}
+
+summary_df <- data.frame(
+  mean   = colMeans(draws[, params, drop = FALSE]),
+  sd     = apply(draws[, params, drop = FALSE], 2, sd),
+  hdi_lb = apply(draws[, params, drop = FALSE], 2, function(v) hdi_95(v)[1]),
+  hdi_ub = apply(draws[, params, drop = FALSE], 2, function(v) hdi_95(v)[2]),
+  check.names = FALSE
+)
+rownames(summary_df) <- sub("^b_", "", params)
+knitr::kable(summary_df, digits = 3, caption = "Bayesian posterior summary")
+```
+
+## Predictors whose 95% HDI excludes zero
+
+Cutpoints are excluded, because a cutpoint differing from zero only locates a category boundary.
+
+```{r bayes-significant, results="asis"}
+slopes <- summary_df[!grepl("^Intercept", rownames(summary_df)), ]
+significant_vars <- slopes[slopes$hdi_lb > 0 | slopes$hdi_ub < 0, ]
+knitr::kable(significant_vars, digits = 3, caption = "Predictors with 95% HDIs excluding zero")
+```
+
+## Sodium tiers
+
+```{r bayes-sodium, results="asis"}
+knitr::kable(summary_df[grepl("^sod", rownames(summary_df)), , drop = FALSE], digits = 3, caption = "Sodium-tier posterior estimates")
+```
+
+## Age
+
+```{r bayes-age, results="asis"}
+knitr::kable(summary_df[grepl("age", rownames(summary_df)), , drop = FALSE], digits = 3, caption = "Age posterior estimate")
+```
+
+
+
+
+# 10. MCMC diagnostics summary
+
+Every fit above was checked with `mcmc_check()`. Targets: R-hat < 1.01, bulk and tail ESS > 400, no divergences, no max-treedepth hits, BFMI > 0.3.
+
+```{r mcmc-summary, results="asis"}
+diag_table <- dplyr::bind_rows(diag_log)
+knitr::kable(as.data.frame(diag_table), digits = 3, caption = "MCMC convergence diagnostic summary")
+```
+
+# 11. Hierarchical sodium prior (NIMBLE)
+
+
+# 11. Innovation / Extension: Hierarchical Sodium Priors
+
+In the original Bayesian model, the sodium coefficients have
+literature-informed Normal priors with a fixed standard deviation
+of 0.2. We extend this model by replacing the fixed standard deviation
+with a shared unknown parameter, sigma_sod.
+
+## 11.1 Prepare data and priors
+
+```{r hier-setup}
+# Install these packages once if necessary:
+# install.packages(c("nimble", "coda"))
+
+library(nimble)
+library(coda)
+
+# Reuse the original Bayesian model's design matrix.
+X_hier <- model.matrix(
+  bayes_formula,
+  data = df_bayes
+)
+
+X_hier <- X_hier[, colnames(X_hier) != "(Intercept)",drop = FALSE]
+
+# brms centers the predictors internally for its
+# ordinal threshold parameterization.
+X_hier <- sweep(
+  X_hier, 2, colMeans(X_hier), "-")
+
+y_hier <- as.integer(df_bayes$stage)
+
+N <- nrow(X_hier)
+P <- ncol(X_hier)
+K <- nlevels(df_bayes$stage)
+
+sodium_names <- c("sod1", "sod3", "sod4")
+
+stopifnot(
+  K == 5,
+  all(is.finite(X_hier)),
+  all(!is.na(y_hier)),
+  all(sodium_names %in% colnames(X_hier)),
+  all(c("age", "pcv", "bu") %in% colnames(X_hier))
+)
+
+# Original priors for regression coefficients
+prior_mu <- setNames(rep(0, P), colnames(X_hier))
+prior_sd <- setNames(rep(2.5, P), colnames(X_hier))
+
+# Literature-informed prior means
+prior_mu["sod1"] <- 0.37
+prior_mu["sod3"] <- 0.16
+prior_mu["sod4"] <- 0.20
+prior_mu["age"] <- 0
+prior_mu["pcv"] <- -0.75
+prior_mu["bu"] <- 0.25
+
+# Original non-sodium prior standard deviations
+prior_sd["age"] <- 0.5
+prior_sd["pcv"] <- 0.4
+prior_sd["bu"] <- 0.2
+
+# Identify sodium coefficients
+is_sodium <- as.integer(
+  colnames(X_hier) %in% sodium_names
+)
+```
+
+## 11.2 Hierarchical model specification
+
+The four ordered cutpoints use Student-t priors like brms.
+
+```{r hier-model}
+hier_code <- nimbleCode({
+
+  # Hyperprior for the shared sodium prior SD
+  sigma_sod ~ dlnorm(
+    meanlog = log(0.2),
+    sdlog = 0.5
+  )
+
+  # Regression coefficient priors
+  for (j in 1:P) {
+
+    sd_beta[j] <-
+      (1 - is_sodium[j]) * prior_sd[j] +
+      is_sodium[j] * sigma_sod
+
+    beta[j] ~ dnorm(
+      mean = prior_mu[j],
+      sd = sd_beta[j]
+    )
+  }
+
+  # Ordered cutpoints: Student-t priors
+  for (k in 1:(K - 1)) {
+    cut[k] ~ dt(
+      mu = 0,
+      sigma = 2.5,
+      df = 3
+    )
+  }
+
+  # Enforce increasing cutpoints
+  for (k in 2:(K - 1)) {
+    ordered_ok[k - 1] ~ dbern(
+      step(cut[k] - cut[k - 1])
+    )
+  }
+
+  # Ordinal logistic likelihood
+  for (i in 1:N) {
+
+    eta[i] <- inprod(
+      Xmat[i, 1:P],
+      beta[1:P]
+    )
+
+    for (k in 1:(K - 1)) {
+      cumprob[i, k] <- ilogit(
+        cut[k] - eta[i]
+      )
+    }
+
+    prob[i, 1] <- cumprob[i, 1]
+
+    for (k in 2:(K - 1)) {
+      prob[i, k] <-
+        cumprob[i, k] -
+        cumprob[i, k - 1]
+    }
+
+    prob[i, K] <- 1 - cumprob[i, K - 1]
+
+    ycat[i] ~ dcat(prob[i, 1:K])
+  }
+})
+```
+
+## 11.3 Initialize and run MCMC
+
+We use the same number of chains and iterations as the
+original Bayesian analysis.
+
+```{r hier-fit, cache=TRUE}
+constants_hier <- list(
+  N = N,
+  P = P,
+  K = K,
+  Xmat = unname(X_hier),
+  prior_mu = unname(prior_mu),
+  prior_sd = unname(prior_sd),
+  is_sodium = is_sodium
+)
+
+data_hier <- list(
+  ycat = y_hier,
+  ordered_ok = rep(1, K - 2)
+)
+
+# Initial values for ordered cutpoints
+stage_counts <- tabulate(
+  y_hier, nbins = K
+)
+
+stopifnot(all(stage_counts > 0))
+
+initial_cut <- qlogis(
+  cumsum(stage_counts)[1:(K - 1)] / N
+)
+
+initial_values <- function() {
+  list(
+    beta = unname(prior_mu),
+    sigma_sod = 0.2,
+    cut = initial_cut
+  )
+}
+
+# Run MCMC
+fit_hier <- nimbleMCMC(
+  code = hier_code,
+  constants = constants_hier,
+  data = data_hier,
+  inits = initial_values,
+  monitors = c("beta", "sigma_sod", "cut"),
+  niter = 4000,
+  nburnin = 2000,
+  nchains = 4,
+  setSeed = c(123, 124, 125, 126),
+  samples = TRUE,
+  samplesAsCodaMCMC = TRUE,
+  summary = FALSE
+)
+```
+
+## 11.4 Posterior results
+
+We examine the posterior distribution of the shared sodium
+prior standard deviation and the three sodium coefficients.
+
+```{r hier-summary, results="asis"}
+hier_draws <- as.matrix(fit_hier)
+
+sodium_cols <- paste0(
+  "beta[",
+  match(sodium_names, colnames(X_hier)),
+  "]"
+)
+
+parameters <- c(
+  "sigma_sod",
+  sodium_cols
+)
+
+posterior_summary <- t(
+  sapply(parameters, function(p) {
+
+    x <- hier_draws[, p]
+
+    c(
+      mean = mean(x),
+      sd = sd(x),
+      lower = unname(quantile(x, 0.025)),
+      upper = unname(quantile(x, 0.975))
+    )
+  })
+)
+
+rownames(posterior_summary) <- c(
+  "sigma_sod",
+  sodium_names
+)
+
+knitr::kable(posterior_summary, digits = 3, caption = "Hierarchical sodium posterior summary")
+
+# Posterior probability that the shared SD
+# exceeds the original fixed value of 0.2
+prob_above_02 <- mean(
+  hier_draws[, "sigma_sod"] > 0.2
+)
+
+cat(sprintf("\n\nPosterior P(sigma_sod > 0.2 | data) = %.3f\n\n", prob_above_02))
+
+# Posterior distribution of the hyperparameter
+hist(
+  hier_draws[, "sigma_sod"],
+  breaks = 40,
+  main = "Posterior of sodium prior SD",
+  xlab = "sigma_sod"
+)
+
+abline(v = 0.2, lty = 2, lwd = 2)
+```
+
+## 11.5 MCMC diagnostics
+
+```{r hier-diagnostics}
+# Convergence diagnostics
+print(
+  gelman.diag(
+    fit_hier,
+    multivariate = FALSE
+  )
+)
+
+# Effective sample sizes
+print(
+  effectiveSize(fit_hier)[parameters]
+)
+
+# Trace plots and posterior densities
+plot(fit_hier[, parameters])
+```
+
+## 11.6 Comparison with the original Bayesian model
+
+We compare the sodium posterior coefficients obtained from
+the original fixed-SD model with the hierarchical model.
+
+```{r hier-comparison, results="asis"}
+original_draws <- posterior::as_draws_matrix(
+  model_bayes
+)
+
+comparison <- do.call(
+  rbind,
+  lapply(seq_along(sodium_names), function(i) {
+
+    nm <- sodium_names[i]
+
+    original <- original_draws[
+      , paste0("b_", nm)
+    ]
+
+    hierarchical <- hier_draws[
+      , sodium_cols[i]
+    ]
+
+    data.frame(
+      coefficient = nm,
+      original_mean = mean(original),
+      hierarchical_mean = mean(hierarchical),
+      original_sd = sd(original),
+      hierarchical_sd = sd(hierarchical),
+      original_lower = quantile(original, 0.025),
+      original_upper = quantile(original, 0.975),
+      hier_lower = quantile(hierarchical, 0.025),
+      hier_upper = quantile(hierarchical, 0.975)
+    )
+  })
+)
+
+rownames(comparison) <- NULL
+
+knitr::kable(comparison, digits = 3, caption = "Original versus hierarchical sodium posterior")
+```
+
+

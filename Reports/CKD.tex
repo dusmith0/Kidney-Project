@@ -1,0 +1,444 @@
+\documentclass[]{article}
+\usepackage[letterpaper, margin=1in]{geometry} 
+\usepackage{url}
+\usepackage{bm}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{siunitx}
+%opening
+\title{Risk Factors for Chronic Kidney Disease}
+\author{Ali Alsaqqa, Alistair, Dustin}
+
+\begin{document}
+	
+	\maketitle
+	
+	\begin{abstract}
+		This report analyzes the risk factors of chronic kidney disease using a 2020 dataset measured in Bangladesh. We compare frequentest analysis to Bayesian one, using verity of prior distributions, and show that the latter does not provide a substantial benefit over the former in this particular research question.
+	\end{abstract}
+	
+	\section{Introduction}
+	One of the most common diseases in modern society is Chronic kidney disease (CKD), which affects more than 670 million individuals around the world \cite{WHO2026}. For this reason, a lot of studies try to understand the risk factors involved in CKD. In this report, we try to address whether the use of prior information and studies on CKD can make a difference on the identification of these risk factors.
+	
+	\section{Scientific Question and Data}
+	Consider an individual with a Chronic Kidney Disease. Healthcare professionals usually classify the severity of CKD using a 'stage', that is assigned a numeric value from 1 (least severe) to 5 (most severe). There are multiple factors that can contribute to a person being more susceptible to CKD. These so-called risk factors include age, diet, family history, etc. This report aims to identify and quantify these risk factors, using a dataset collected among patients in one of Bangladesh hospitals \cite{Islam2020}.
+	
+	This dataset includes 200 patients distributed among the 5 CKD stages (plus some healthy individuals). there are many variables that can be used, and are explained as below:
+	
+	\begin{itemize}
+		\item bp: diastolic blood pressure, which is the well known measurement.
+		\item bp limit: this seems to be a classification of the bp state.
+		\item sg: specific gravity, measures urine concentration, which is related to how well the kidney functions.
+		\item al: albumine, which is a protein whose presence in urine may indicate kidney disease.
+		\item rbc: red blood cells in urine.
+		\item su: sugur in urine.
+		\item pc: pus cells, which is related to white blood cells in urine.
+		\item pus cells clumps, indicates whether pus cells are present in aggregates in urine.
+		\item ba: bacteria in urine.
+		\item bgr: blood glucose random, which is measured without requiring fasting.
+		\item bu: measured urea in blood.
+		\item sod: sodium level in blood.
+		\item sc: serum concentration, which measures creatinine in blood.
+		\item pot: potasium concentration in blood.
+		\item hemo: hemoglobin, amount of oxygen-carrying protein in blood.
+		\item pcv: packed cell volume, percentage of blood volume occupied by red blood cells.
+		\item rbcc: red blood cell count.
+		\item wbcc: white blood cell count.
+		\item htn: hypertension, which is a condition of high blood pressure.
+		\item dm: diabetes mellitus, indication of diabetes.
+		\item cad: coronary artery disease.
+		\item appet: good or bad appetite.
+		\item pe: pedal edema, swelling of the feet or ankle.
+		\item ane: anemia, insufficient red blood cells.
+		\item grf: glomerular filteration rate, which measures how effectively the kidney filters blood.
+		\item stage: CKD stage
+		\item class: CKD or not.
+		\item affected: similar to class.
+		\item age: patient age.
+	\end{itemize}
+	\section{Bayesian Model}
+	We fit two models in our report. The first is (frequentest) proportional-odds ordinal logistic regression. The second is (Bayesian) proportional-odds logistic regression.
+	
+	Let ${Y_i}$ denote the CKD stage of patient $i$:
+	
+	$${Y_i} \in \{1,2,3,4,5\}$$ 
+	
+	Let $\bm{x_i} = (x_{i1}, \cdot, x_{ip})^T$ be the vector of risk factors like sc, pot, hemo, etc. Let $\bm{\beta}=(\beta_1, \cdots, \beta_p)^T$ denote the regression coefficients. In a standard linear regression, we fit continuous factors to produce a continuous outcome. Since here we are trying to predict an outcome (CKD stage) with finite range, we instead need a model like logistic regression, where the output is taken through a nonlienar function (e.g. sigmoid), whose argument is the linear model: $\sigma(z) = \frac{1}{1+e^{-z}}$, where $z=\beta_0 + \beta_1 x$. This forces the output to be strictly between 0 and 1, which represent a probability naturally. The next step would be to invert this to write the linear combination in terms of probability. After some simplification we arrive at $$\log{ \left(\frac{p}{1-p} \right)}  = \beta_0 + \beta_1 x$$. The left hand side is log of odds, so it is called logit. This is standard logistic regression.
+	
+	Two complications are now added. First, CKD stage is not just 0 or 1: it is 1, 2, 3, 4 or 5. Second, CKD stage is naturally ordered. 2 comes after 1. This means we can't just use standard multi-class logistic regression as it ignores the order. The solution is to use cumulative probability, where we predict being in a stage $j$ or lower, i.e. $P(Y_i \leq k | \bm{x_i})$. This leads to the following model:
+	
+	$$\log\left(\frac{P(Y_i \leq k | \bm{x_i})}{P(Y_i > k | \bm{x_i})}\right) = \alpha_k - \sum_{j=1}^{p}{\beta_j x_{ij}}$$
+	for $k=1,2,3,4$, where 
+	$$\alpha_1 < \alpha_2 < \alpha_3 < \alpha_4$$
+	
+	represent the thresholds between the 5 CKD stages. Notice the similarity to the previous standard logistic regression. The denominator is still 1-numerator, because $1-P(Y_i \leq k | \bm{x_i}) = P(Y_i > k | \bm{x_i})$. So this is still odds.
+	
+	The previous equation defines the model that links probabilities to regression coefficients and CKD stage. It is, therefore, the likelihood. Both the frequentist and Bayesian approaches use the same likelihood function, they just differ in how to evaluate the coefficients. The frequentist approach uses Maximum Likelihood Estimator, while the Bayesian approach use Bayes theorem, so in addition to the likelihood we also need the priors. Thesecccccccc will be defined in the next section.
+	
+	
+	\section{Prior Distributions}
+	Our approach to obtaining the priors was as follow. After cleaning the data and removing highly correlated variables, and removing any variable that is more of an indicator rather than a risk factor, we ran the frequentist model and identified the most important risk factors based on p-value < 0.05. The remaining variables where less than 5 so we took these and started looking for a prior. Necessarily, this approach is biased since there may have been a risk factor that is important in the (proper) Bayesian setting, but we just didn't use its actual informative prior due to how the frequentist model performed. With that said, here are the main variables that were included with an informative prior:
+	
+	\begin{itemize}
+		\item Sodium. The prior for sodium as a risk factor was obtained from the study \cite{Lim2016}. This study identified a relation between sodium levels and CKD. They broke down sodium into 4 levels and associated each with a CKD Hazard Ratio (table 4 of the study). To use, we first converted HR into Odds by taking the log of HR. The resulting values are then assigned as means of a Gaussian prior for each sodium level. The standard deviation should come from the standard error in the study, which turns out to be about 0.1 to 0.18. We instead use 0.2 uniformly across all levels' priors to be conservative.
+		\item Urea level ('bu'). This comes from the study \cite{Laville2022}. This study, in figure 5, reports the Hazard Ratio for three levels of urea. Level 1 is taken as baseline. Level 2 compared to the baseline corresponds to urea level of 15 mmol/L, which we need to convert to our units of mg/dL to get 90 mg/dL. The HR is 1.3, and taking the log gives 0.27, which we approximate to 0.25 and use as the mean of the Gaussian prior. Because this study shows different HR for different levels (i.e. level 3 to 2 is different than 2 to 1), we assigned a standard deviation of 0.2 to allow for that level of variability.
+		\item packed cell volume (pcv). This prior comes from the study \cite{Salwaji2023}. Table 1 of the study specifically lists measurements of pcv for different CKD stages. While no Hazard Ratio is provided, we use -0.75 as a mean for our prior given the study establishes a negative correlation. This is a modeling choice based on the study, but not a directly measurement from it.
+		\item age. The age prior is based on the study \cite{Liu2021}. The study shows that we can't simply assume that older people will be more likely to develop more sever kidney disease. Therefore we assign 0 to our prior mean, with a standard deviation that represent out assessment of the uncertainty (currently set to 0.5).
+	\end{itemize}
+	
+	\section{Posterior Computation and Diagnostics}
+	The posterior distribution for the chosen model, the Baysian Ordinal Logistic Regression, takes the form $p(\beta, \tau | y, X) \propto p(y | \beta, \tau, X)p(\beta)p(\tau)$. Where $\beta$ are the regression coefficients and $\tau$ is the ordered threshold cutoffs $(\tau_1 < \tau_2 < ... < \tau_{k-1})$. The likelihood function, as defined above, $p(y | \beta, \tau, X)$ where $y_i \in {1,2,...,D}$ are the CKD stages can be expressed as: 
+	
+	$$P(y_i \le k | \beta, \tau, x_i) = logit^{-1}(\tau_k - x_i^{T} \beta) = \frac{1}{1 + \exp(-(\tau_k - x_i^{T} \beta)}$$
+	
+	
+	Then, as each stage is cumulative, the probability of observation $i$ in category $y_i$ is:
+	
+	$$p(y | \beta, \tau, x_i) = logit^{-1}(\tau_{y_i} - x_i^{T} \beta) - logit^{-1}(\tau_{y_i - 1} - x_i^{T} \beta)$$
+	
+	And, assuming observations are conditionally independent give the likelihood factors, having removed the highly correlated covariances: 
+	
+	$$p(y_i | \beta, \tau, x_i) = \prod_{i=1}^{N}(\frac{1}{1 + \exp(-(\tau_{y_i} - x_i^{T} \beta)}) - \frac{1}{1 + \exp(-(\tau_{y_i - 1} - x_i^{T} \beta)}))$$
+	
+	
+	Combining the joint likelihood, priors, and $p(\tau) \propto p_0(\tau) \cdot \mathcal{I}(\tau_1 < \tau_2 < ... < t_{k - 1})$  gives:
+	
+	$$p(\beta, \tau | y, X) \propto \prod_{i=1}^{N}(\frac{1}{1 + \exp(-(\tau_{y_i} - x_i^{T} \beta)}) - \frac{1}{1 + \exp(-(\tau_{y_i - 1} - x_i^{T} \beta)})) \cdot \mathrm{e}^{-.5 \sum_{m}(\frac{\beta_m - \mu_m}{\sigma_m}^2)} \cdot p(\tau)$$
+	
+	
+	This posterior model can be easily achieved in R using brms package. 4000 iterations on 4 chains were used, with the first 2000 burned. The sampler resulted in a Gelman-Rubin Rhat value of $\leq$ 1.01. The effective sample size was $\geq$6500, which is good. The trace plots are shown in the figure below for one of the other models. The autocorrelation plots exhibit a sharp drop after the first 5 lags, indicating good mixing of the data.
+	
+	\section{Posterior Results and Interpretation}	
+	Five of the twenty-three predictor variables had a 95\% HDI that did not contain zero. These were bu, htn, sod1, pcv, and age. From this we can confidently say that these variables were statistically significant in our model. That is not to say that the other predictors have no effect on CKD, but rather that our data did not give a strong enough indication for us to confirm any effect.
+	
+	\begin{table}[htbp]
+		\centering
+		\caption{Posterior estimates and odds ratios for model predictors}
+		\label{tab:predictors}
+		
+		\begin{tabular}{lcccc}
+			\toprule
+			Predictor & Mean & 95\% HDI & OR per unit & OR 95\% interval \\
+			\midrule
+			bu & 1.076 & [0.789, 1.367] & 2.93 & [2.20, 3.92] \\
+			htn & 1.227 & [0.325, 2.069] & 3.41 & [1.38, 7.91] \\
+			sod1 ($\le$133 vs 133--138) & 0.441 & [0.079, 0.811] & 1.55 & [1.08, 2.25] \\
+			pcv & $-0.443$ & [$-0.683$, $-0.204$] & 0.64 & [0.51, 0.82] \\
+			age & 0.246 & [0.079, 0.410] & 1.28 & [1.08, 1.51] \\
+			\bottomrule
+		\end{tabular}
+		
+	\end{table}
+	
+	Using an Odds-Ratio we can order these predictors by which have the greatest effect on our response variable with each unit increase. It should be noted here that we binned several variables in our data for these models. Much of our data was obtained in ranges (e.g. age was recorded as $<12$, 12--20, 20--27, $\ldots$, $\geq 74$), in order to build our models we converted this to categorical data (e.g. for age, $<12 = 1$, 12--20 = 2, etc). So an increase of one unit for age does not indicate that the patient is one year older, but rather approximately eight years older. Bu, sod, pcv, and age were binned in this way, htn however was simply a binary variable $[0,1]$ representing presence or absence.
+	
+	\begin{itemize}
+		
+		\item \textbf{htn} -- Highest OR per unit. Patients with hypertension (high blood pressure) were approximately 3.4 times more likely to have a higher stage of CKD than those without.
+		
+		\item \textbf{bu} -- A higher level of urea present in a patient's blood was a strong indicator of kidney disease. For every unit increase ($\sim 40$ mg/dL), patients are approximately 2.9 times more likely to have a higher stage of CKD.
+		
+		\item \textbf{pcv} -- People with anemia (low red cell volume) are more likely to experience kidney disease. For every unit decrease ($\sim 3.9\%$) in red cell volume, patients are about 1.6 times more likely to have a higher stage of kidney disease.
+		
+		\item \textbf{sod1} -- For every unit increase in sodium (5 mEq/L) we saw a 1.55 times increase in probability of higher CKD stage. However, oddly, only to a certain point. As sodium levels increased more (beyond $\sim 133$ mEq/L), our HDIs began including zero and sodium became a less reliable predictor.
+		
+		\item \textbf{age} -- Older patients have a higher chance of more severe CKD. For every unit increase in age ($\sim 8$ years) we saw a 1.28 times increase in probability to have a higher CKD stage.
+		
+	\end{itemize}
+	
+	
+	\section{Sensitivity Analysis and Model Checking}
+	As mentioned in section 5, a number of our priors' standard deviations come from our judgment of the study, as these studies don't always provide a clear uncertainty estimate. It is important, therefore, to understand the effect of this standard deviation choice on the coefficients.
+	
+	In this section we perform this sensitivity analysis in the traditional way, where we vary the standard deviation in an interval around the value used, and monitor the impact on the coefficient being estimated. Most of the coefficients are highly sensitive to these standard deviations. The sensitivity is not linear, so the slope will change depending on the standard deviation. It thus a bit subjective as to how we describe the results. If we focus on a small region around the chosen sd value then the curve is nearly linear with a not-so-large slope, but as soon as we step a bit outside the slope starts to change considerably.
+	
+	\section{Alternative Analysis, Comparison, and Bayesian Justification}	
+	For the frequentist approach we started with some fairly basic EDA. Variables were first researched for redundancy and relevancy to our work. For example, grf was removed as it is explicitly how stage (our response variable) is measured; they are directly correlated. Following this we looked at correlation heat matrix plots and used VIF (Variance Inflation Factor) testing to remove predictors with high levels of multicollinearity. We decided to drop anything with a VIF $\geq 5$ (one at a time to ensure we didn't remove a predictor we shouldn't) as that still left us with quite a few predictors to work with. After some research we also decided to drop the remaining BP variable. 
+	
+	As mentioned briefly in Section 3, we built a proportional-odds ordinal logistic regression model. To start we simply fit a model with all of the potential prediction variables left after our EDA. These can be viewed on the VIF table in the appendix. From here we selected our final predictors based on the p-value from the model. Anything with a p-value of $> 0.05$ was removed. This left us with sod, bu, age, and pcv. We also decided to include htn in this model as its p-value barely exceeded 0.05 and hypertension could act as a substitute for the promising BP variables that had to be removed. See Table \ref{tab:ordered_logit}.
+	
+	Comparing the results of the final models of our Bayesian and Frequentist analysis, the differences are not stark. Sod, bu, age, pcv, and htn all performed very similarly in both models. We performed Leave One Out Cross Validation to compare our Bayesian model and our frequentist model, and the Bayesian model did barely outperform its frequentist counterpart (-239.72 vs. -240.31 ELPD). While there is a slight measurable benefit to the Bayesian method being used for this problem, it could be argued that a simple regression model would give approximately the same results. However, it is worth noting that had it not been for the lack of information provided for the BP diastolic and BP limit variables, htn may not have been included in the frequentist analysis. In which case the Bayesian method would have the advantage of an additional predictor.
+	
+	
+	\section{Innovation or Extension}
+	The model used sodium coefficient priors, one for each level. These priors used an assumed standard deviation of 0.2. Here we follow a hierarchical model approach instead, where we replace the fixed 0.2 by a shared hyper parameter $\tau$, that itself comes from a prior log normal distribution:
+	
+	$$
+	\begin{aligned}
+		\beta_{\mathrm{sod1}}\mid\sigma_{\mathrm{sod}} &\sim N(0.37,\sigma_{\mathrm{sod}}^2),\\
+		\beta_{\mathrm{sod3}}\mid\sigma_{\mathrm{sod}} &\sim N(0.16,\sigma_{\mathrm{sod}}^2),\\
+		\beta_{\mathrm{sod4}}\mid\sigma_{\mathrm{sod}} &\sim N(0.20,\sigma_{\mathrm{sod}}^2),\\
+		\sigma_{\mathrm{sod}} &\sim \operatorname{LogNormal}(\log(0.2),0.5^2).
+	\end{aligned}
+	$$
+	
+	The lognormal distribution above has a median value of 0.2, exactly what we were assuming before. But now it is shared prior across the 4 levels.
+	
+	For this section we simply report the learned sigma value. The result of the MCMC is as follows:
+
+\begin{table}[htbp]
+	\centering
+	\begin{tabular}{l rrrr rrrr}
+		\toprule
+		& \multicolumn{4}{c}{\textbf{Original}} & \multicolumn{4}{c}{\textbf{Hierarchical}} \\
+		\cmidrule(lr){2-5} \cmidrule(lr){6-9}
+		\textbf{Parameter} & \textbf{Mean} & \textbf{SD} & \textbf{Lower} & \textbf{Upper} & \textbf{Mean} & \textbf{SD} & \textbf{Lower} & \textbf{Upper} \\
+		\midrule
+		$\sigma_{\text{sod}}$ & \multicolumn{1}{c}{---} & \multicolumn{1}{c}{---} & \multicolumn{1}{c}{---} & \multicolumn{1}{c}{---} & $0.313$ & $0.175$ & $0.091$ & $0.738$ \\
+		\midrule
+		\texttt{sod1} & $0.44133$ & $0.189$ & $0.0785$ & $0.809$ & $0.4976$ & $0.271$ & $0.0207$ & $1.119$ \\
+		\texttt{sod3} & $0.05540$ & $0.177$ & $-0.2925$ & $0.396$ & $-0.0366$ & $0.273$ & $-0.6746$ & $0.389$ \\
+		\texttt{sod4} & $-0.00719$ & $0.185$ & $-0.3652$ & $0.354$ & $-0.2133$ & $0.393$ & $-1.1901$ & $0.309$ \\
+		\bottomrule
+	\end{tabular}
+\end{table}
+	
+	By construction, the median of sigma is the value we originally chose (0.2), so the fact that this mean is 0.313 is not surprising. But the interesting part here is the learned uncertainty on sigma is relatively large at 0.175. Also note how sod1 does not change significantly between the two approaches, while sod3 and sod4 do.
+	
+	
+	\section{Why is the Bayesian approach justified for this problem?}
+	The comparison to the frequentest model showed that the results, particularly the coefficients values, where comparable. This was a surprise to us given we used informative priors for some of the variables. We expected that to cause the coefficients to vary significantly, but they didn't.  In a real study, subject matter experts (e.g. physicians or health researchers) should be consulted to properly formulate these priors.
+	
+	\section{AI Use Statement}
+	Multiple models of AI were used, including Calude Opos 5.5, GPT 5.6 Sol, and others. Two main tasks used AI. First, it was used to research prior literature especially to find prior distributions for the various parameters. Second, it was used as a fast coding assistant for both the initial Python and latter R code. AI was not used, however, for writing any part of this report.
+	
+	\section{Appendix - Exploratory Data Analysis}
+	
+	Some of the initial exploratory data analysis we did is shown here. 
+	
+	% Preamble: \usepackage{booktabs, siunitx}
+	
+	
+	\begin{table}[htbp]
+		\centering
+		\caption{Ordered Logistic Regression Results}
+		\label{tab:ordered_logit}
+		
+		\small
+		
+		\begin{tabular}{lrrrrrr}
+			\toprule
+			\textbf{Predictor} &
+			\textbf{Coef.} &
+			\textbf{SE} &
+			\textbf{z} &
+			\textbf{p-value} &
+			\multicolumn{2}{c}{\textbf{95\% CI}} \\
+			
+			\cmidrule(lr){6-7}
+			
+			& & & & & \textbf{Lower} & \textbf{Upper} \\
+			
+			\midrule
+			
+			bp (Diastolic) & 0.6928 & 0.335 & 2.067 & 0.039 & 0.036 & 1.350 \\
+			sg             & 0.0052 & 0.185 & 0.028 & 0.978 & -0.358 & 0.369 \\
+			al             & -0.1090 & 0.209 & -0.521 & 0.602 & -0.519 & 0.301 \\
+			rbc            & -0.4793 & 0.708 & -0.677 & 0.499 & -1.868 & 0.909 \\
+			su             & 0.2175 & 0.254 & 0.857 & 0.391 & -0.280 & 0.715 \\
+			pc             & -0.1198 & 0.661 & -0.181 & 0.856 & -1.415 & 1.175 \\
+			pcc            & 0.5695 & 0.766 & 0.743 & 0.457 & -0.932 & 2.072 \\
+			ba             & 0.6719 & 1.019 & 0.660 & 0.509 & -1.324 & 2.668 \\
+			bgr            & 0.1053 & 0.140 & 0.750 & 0.453 & -0.170 & 0.380 \\
+			bu             & 2.4256 & 0.429 & 5.652 & 0.000 & 1.584 & 3.267 \\
+			sod            & -0.4712 & 0.193 & -2.447 & 0.014 & -0.849 & -0.094 \\
+			sc             & 17.3855 & 249.492 & 0.070 & 0.944 & -471.610 & 506.381 \\
+			pot            & 0.3462 & 23.204 & 0.015 & 0.988 & -45.133 & 45.825 \\
+			pcv            & -0.3173 & 0.149 & -2.123 & 0.034 & -0.610 & -0.024 \\
+			rbcc           & -0.0800 & 0.178 & -0.450 & 0.653 & -0.429 & 0.268 \\
+			wbcc           & -0.0556 & 0.167 & -0.333 & 0.739 & -0.382 & 0.271 \\
+			htn            & 0.9215 & 0.521 & 1.770 & 0.077 & -0.099 & 1.942 \\
+			dm             & -0.0016 & 0.529 & -0.003 & 0.998 & -1.039 & 1.036 \\
+			cad            & -0.8992 & 0.650 & -1.383 & 0.167 & -2.173 & 0.375 \\
+			appet          & 1.0129 & 0.525 & 1.930 & 0.054 & -0.016 & 2.041 \\
+			pe             & 0.1507 & 0.615 & 0.245 & 0.806 & -1.055 & 1.356 \\
+			ane            & -0.6723 & 0.654 & -1.028 & 0.304 & -1.954 & 0.609 \\
+			age            & 0.3031 & 0.092 & 3.302 & 0.001 & 0.123 & 0.483 \\
+			
+			\midrule
+			\multicolumn{7}{l}{\textit{Threshold Parameters}} \\
+			\midrule
+			
+			0/1 & -2.7920 & 1.407 & -1.984 & 0.047 & -5.551 & -0.033 \\
+			1/2 & 0.6839 & 0.157 & 4.364 & 0.000 & 0.377 & 0.991 \\
+			2/3 & 0.6941 & 0.166 & 4.192 & 0.000 & 0.370 & 1.019 \\
+			3/4 & 2.9433 & 13.146 & 0.224 & 0.823 & -22.822 & 28.709 \\
+			
+			\bottomrule
+		\end{tabular}
+		
+		\vspace{3mm}
+		
+		\begin{minipage}{0.9\linewidth}
+			\footnotesize
+		\end{minipage}
+		
+	\end{table}
+	
+	\begin{table}
+		\centering
+		\caption{Variance inflation factors for the initial predictor set.}
+		\label{tab:vif}
+		\begin{tabular}{l S[table-format=1.2]}
+			\toprule
+			\textbf{Feature} & {\textbf{VIF}} \\
+			\midrule
+			bu              & 4.741 \\
+			sc              & 4.194 \\
+			pcv             & 3.045 \\
+			pc              & 2.622 \\
+			al              & 2.471 \\
+			htn             & 2.441 \\
+			su              & 2.358 \\
+			bgr             & 2.337 \\
+			dm              & 2.324 \\
+			rbcc            & 2.128 \\
+			pcc             & 1.873 \\
+			ane             & 1.860 \\
+			sod             & 1.724 \\
+			sg              & 1.682 \\
+			pot             & 1.656 \\
+			pe              & 1.603 \\
+			rbc             & 1.515 \\
+			appet           & 1.486 \\
+			cad             & 1.392 \\
+			wbcc            & 1.381 \\
+			ba              & 1.345 \\
+			age             & 1.305 \\
+			bp (Diastolic)  & 1.137 \\
+			\bottomrule
+		\end{tabular}
+	\end{table}
+	
+	\clearpage
+	\section*{Figures}
+	
+	\begin{figure}[htbp]
+		\centering
+		\includegraphics[scale=0.75]{trace.png}
+		\caption{Trace plots for each variable, across all 4 chains.}
+	\end{figure}
+	
+	\begin{figure}[htbp]
+		\centering
+		\includegraphics[scale=0.75]{acf.png}
+		\caption{ACF plots for each variable, across all 4 chains.}
+	\end{figure}
+	
+	\begin{figure}[htbp]
+		\centering
+		
+		% First row
+		\begin{subfigure}[b]{0.48\textwidth}
+			\centering
+			\includegraphics[scale=0.3]{sod_sa.png}
+			\caption{Sodium}
+			\label{fig:sensitivity_sodium}
+		\end{subfigure}
+		\hfill
+		\begin{subfigure}[b]{0.48\textwidth}
+			\centering
+			\includegraphics[scale=0.3]{age_sa.png}
+			\caption{Age}
+			\label{fig:sensitivity_age}
+		\end{subfigure}
+		
+		\vspace{0.5cm}
+		
+		% Second row
+		\begin{subfigure}[b]{0.48\textwidth}
+			\centering
+			\includegraphics[scale=0.3]{pcv_sa.png}
+			\caption{Packed Cell Volume (PCV)}
+			\label{fig:sensitivity_pcv}
+		\end{subfigure}
+		\hfill
+		\begin{subfigure}[b]{0.48\textwidth}
+			\centering
+			\includegraphics[scale=0.3]{bu_sa.png}
+			\caption{Blood Urea (BU)}
+			\label{fig:sensitivity_bu}
+		\end{subfigure}
+		
+		\caption{Sensitivity analysis of the four prior distributions used.}
+		
+		\label{fig:prior_sensitivity}
+	\end{figure}
+	
+	\begin{figure}[htbp]
+		\centering
+		\includegraphics[scale=0.8]{dist.png}
+		\caption{Histograms of the various variables.}
+	\end{figure}
+	
+	\begin{figure}[htbp]
+		\centering
+		\includegraphics[scale=0.8]{corr.png}
+		\caption{Correlation matrix heat plot.}
+	\end{figure}
+	
+	\clearpage
+	
+	\begin{thebibliography}{9}
+		\bibitem{WHO2026}
+		World Health Organization.
+		\textit{Kidney disease}.
+		April 20, 2026.
+		\url{https://www.who.int/news-room/fact-sheets/detail/kidney-disease}
+		
+		\bibitem{Islam2020}
+		M. A. Islam, S. Akter, M. S. Hossen, S. A. Keya,
+		S. A. Tisha, and S. Hossain.
+		\textit{Risk Factor Prediction of Chronic Kidney Disease
+			based on Machine Learning Algorithms}.
+		2020 3rd International Conference on Intelligent
+		Sustainable Systems (ICISS),
+		Thoothukudi, India, 2020, pp. 952--957.
+		\url{https://doi.org/10.1109/ICISS49785.2020.9315878}
+		
+		\bibitem{Lim2016}
+		L. Lim, N. C. Tsai, M. Y. Lin, et al.
+		\textit{Hyponatremia is Associated with Fluid Imbalance
+			and Adverse Renal Outcome in Chronic Kidney Disease
+			Patients Treated with Diuretics}.
+		Scientific Reports, vol. 6, article 36817, 2016.
+		\url{https://doi.org/10.1038/srep36817}
+		
+		\bibitem{Laville2022}
+		S. M. Laville, A. Couturier, O. Lambert, M. Metzger,
+		N. Mansencal, C. Jacquelinet, M. Laville, L. Frimat,
+		D. Fouque, C. Combe, B. M. Robinson, B. Stengel,
+		S. Liabeuf, Z. A. Massy, et al.
+		\textit{Urea levels and cardiovascular disease in
+			patients with chronic kidney disease}.
+		Nephrology Dialysis Transplantation,
+		vol. 38, no. 1, pp. 184--192, 2023.
+		\url{https://doi.org/10.1093/ndt/gfac045}
+		
+		\bibitem{Salwaji2023}
+		S. Salwaji, A. Ananthaneni, V. S. Guduru,
+		M. K. Pasupuleti, P. H. Kuberappa, and B. Bagalad.
+		\textit{Hematological, biochemical, and periodontal
+			alterations at three different stages of chronic
+			kidney disease patients with diabetes:
+			a cross-sectional study}.
+		Frontiers of Oral and Maxillofacial Medicine, 2023.
+		\url{https://doi.org/10.21037/fomm-22-59}
+		
+		\bibitem{Liu2021}
+		P. Liu, R. R. Quinn, N. N. Lam, H. Al-Wahsh,
+		M. M. Sood, N. Tangri, M. Tonelli, and P. Ravani.
+		\textit{Progression and Regression of Chronic Kidney
+			Disease by Age Among Adults in a Population-Based
+			Cohort in Alberta, Canada}.
+		JAMA Network Open, vol. 4, no. 6,
+		article e2112828, 2021.
+		\url{https://doi.org/10.1001/jamanetworkopen.2021.12828}
+		
+	\end{thebibliography}
+	
+\end{document}
