@@ -53,11 +53,11 @@ This repository implements a **Bayesian Proportional-Odds Cumulative Logit Model
    * Modeled serum sodium tier effects (`sod1`, `sod2`, `sod3`) using a shared hierarchical variance component ($\sigma_{\text{sod}} \sim \text{Half-Normal}(0, 0.5)$) to allow prior distributions for the variance of sod. Interestingly, sod1 remained significant, but increased serum sodium levels do not contribute to higher CKD stages. 
 
 ---
-## Visuals
+## :bar_chart: Visuals
 
 ![Correlation Matrix Heatmap](Images/Heatmap.png)
 ![Ordinal Covariate Distributions](Images/Hist.png)
-![Discrete Covariate Boxplots](Images/Descrete_boxplot.png)
+![Discrete Covariate Boxplots](Images/Descrete_boxplots.png)
 ![Effect of PCV](Images/pcv.png)
 ![Effect of Age](Images/age.png)
 ![Model D Predictions](Images/Predict.png)
