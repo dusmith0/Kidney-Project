@@ -42,25 +42,25 @@ This repository implements a **Bayesian Proportional-Odds Cumulative Logit Model
 
 1. **Variable Selection & Model Comparison:**
    * Fitted a full 21-predictor model with regularized horseshoe priors to shrink noise covariates toward zero.
-   * Evaluated four reduced candidate models (`Model A` through `Model D`) using PSIS-LOO (`loo_compare`). **Model B** (`stage ~ bu + htn + sod + pcv + age`) achieved optimal predictive accuracy and parsimony.
+   * Evaluated four reduced candidate models (`Model A` through `Model D`) using PSIS-LOO (`loo_compare`). **Model D** (`stage ~ htn + age + pcv + sod(linear)`) achieved optimal predictive accuracy and parsimony.
 2. **Primary Risk Factors:**
    * Elevated **blood urea (`bu`)**, presence of **hypertension (`htn`)**, and mild-to-moderate **hyponatremia (`sod1`)** substantially increase the cumulative log-odds of being in a more advanced CKD stage.
    * Higher **packed cell volume (`pcv`)** exhibits a strong protective effect (lower odds of advanced CKD stage).
 3. **Prior Sensitivity & Diagnostics:**
    * Posterior distributions remained stable across informative literature-based priors, weakly informative priors, and Student-$t$ priors, confirming strong likelihood dominance.
-   * MCMC diagnostics showed well-mixed chains ($\hat{R} \approx 1.00$, high effective sample sizes) and strong posterior predictive calibration across all five stages.
+   * MCMC diagnostics showed well-mixed chains and strong posterior predictive calibration across all five stages.
 4. **Hierarchical Sodium Extension (`NIMBLE`):**
-   * Modeled serum sodium tier effects (`sod1`, `sod2`, `sod3`) using a shared hierarchical variance component ($\sigma_{\text{sod}} \sim \text{Half-Normal}(0, 0.5)$) to stabilize estimates in sparse severe hyponatremia categories.
+   * Modeled serum sodium tier effects (`sod1`, `sod2`, `sod3`) using a shared hierarchical variance component ($\sigma_{\text{sod}} \sim \text{Half-Normal}(0, 0.5)$) to allow prior distributions for the variance of sod. Interestingly, sod1 remained significant, but increased serum sodium levels do not contribute to higher CKD stages. 
 
 ---
 ## Visuals
 
-![Correlation Matrix Heatmap](images/Heatmap.png)
-![Ordinal Covariate Distributions](images/Hist.png)
-![Discrete Covariate Boxplots](images/Descrete_boxplot.png)
-![Effect of PCV](images/pcv.png)
-![Effect of Age](images/age.png)
-![Model D Predictions](images/Predict.png)
+![Correlation Matrix Heatmap](Images/Heatmap.png)
+![Ordinal Covariate Distributions](Images/Hist.png)
+![Discrete Covariate Boxplots](Images/Descrete_boxplot.png)
+![Effect of PCV](Images/pcv.png)
+![Effect of Age](Images/age.png)
+![Model D Predictions](Images/Predict.png)
 
 
 ## 🛠️ Tech Stack & Dependencies
